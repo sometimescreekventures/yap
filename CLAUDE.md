@@ -1,0 +1,71 @@
+# CLAUDE.md
+
+Guidance for Claude Code when working on this repo.
+
+## What this is
+
+Linux push-to-talk dictation daemon. Hold the configured hotkey, speak, release — Parakeet-TDT-0.6B-v2 transcribes and the result is typed into the focused window via `xdotool type` (X11) or `ydotool type` (Wayland). Coexists with `~/tools/whisper/dictate.py` (Super+Space, faster-whisper). Yap runs on a different hotkey; **do not modify anything under `~/tools/whisper/`**.
+
+Single-file implementation in `yap.py`. No tests, no CI. Steps 1–3 of the build order are done (skeleton + CLI + SIGHUP reload + installer + systemd unit). Hot-plug of keyboards is handled in-loop. **Still deferred — do not implement unprompted**: VAD, trailer-hallucination scrub, continuation-space heuristic, single-instance lock, `grab()` to suppress hotkey passthrough.
+
+## Running
+
+- Dedicated venv lives at `~/.local/share/yap/` — **not** inside the repo. The system `python3` is anaconda3 with a libstdc++ mismatch that breaks `sounddevice` (`libportaudio.so.2` → `GLIBCXX_3.4.32 not found`), so system python is unusable for this tool. Use `/usr/bin/python3` (3.12 on Ubuntu) as the venv's base.
+- Install everything via `./install.sh` from the repo root. Idempotent: re-running it is a no-op when the venv + nemo are already present. Writes the CLI wrapper to `~/.local/bin/yap` and the user unit to `~/.config/systemd/user/yap.service`.
+- Requires the user to be in the `input` group (evdev reads `/dev/input/event*`). `install.sh` warns if you're not. Fix: `sudo usermod -aG input $USER && newgrp input` (or log out/in).
+- Under systemd: `systemctl --user enable --now yap`. Logs: `yap logs`. Reload config without reloading the 6-second model: `systemctl --user reload yap` (maps to SIGHUP).
+
+## CLI
+
+All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `yap mic`, `yap hotkey`, etc. return in ~400 ms cold. The `main()` entry point in `yap.py` routes via `_COMMANDS`; add new ones there.
+
+- `yap` — run the daemon (what systemd invokes).
+- `yap devices` — list input-capable audio devices with the system default flagged.
+- `yap mic [SUBSTRING]` — show current, or set and verify the substring matches a device.
+- `yap hotkey [KEY_NAME]` — show current, or validate + set. Bare names like `F13` auto-prepend `KEY_`.
+- `yap logs [journalctl-args]` — `execvp`s into `journalctl --user -u yap`.
+- `yap restart` — `execvp`s into `systemctl --user restart yap`.
+- `yap help` — usage.
+
+## Architecture notes
+
+- **evdev, not pynput.** Chosen for X11 + Wayland parity with no DE coupling. Tradeoff: requires `input` group membership, and evdev has no built-in hot-plug (unlike XInput). `_enumerate_keyboards()` filters to devices whose `EV_KEY` capabilities include both `KEY_A` and `KEY_ENTER`, which skips mice / gamepads. The `selectors` loop watches all of them because laptops + external keyboards each present their own event device.
+- **Hot-plug handling.** The hotkey loop does a `readdir` of `/dev/input` every 2 s and compares paths against the currently-watched set. New paths get the full capability check (~1 ms of ioctls per device) and are registered. Devices that vanish mid-read raise `OSError: ENODEV`, which is caught and the device is dropped from the selector cleanly. Steady-state cost of the scan when nothing changes is ~66 μs (a readdir + a set diff — no ioctls). A tri-mode Bluetooth keyboard switching between machines triggers drop/pickup with ≤2 s latency and no manual reload.
+- **Single key, press-and-hold.** `ev.value == 1` is key-down, `0` is key-up, `2` is autorepeat (ignored). No combos in v1.
+- **Audio sample rate.** `find_mic()` opens the stream at the mic's *native* sample rate, not 16 kHz. The Yeti X rejects forced 16 kHz and crashes the stream. Resampling to 16 kHz happens in `resample_to_16k()` via `np.interp` after the stream closes. Cheap enough (~1 ms for a 3 s clip) that torch-resample isn't worth the dep.
+- **Model API.** `nemo_asr.ASRModel.transcribe([ndarray], batch_size=1, verbose=False)` is used in NeMo ≥1.18. In some versions it returns `(hyps, all_hyp)`; the wrapper normalises that. Each hypothesis has `.text`; older versions returned plain strings — both are handled.
+- **Warmup.** 0.5 s of silence is transcribed at startup so the CUDA kernels are JIT'd before the first real utterance. This is ~the single biggest latency win vs. cold inference on Parakeet-TDT. Don't remove it.
+- **ALSA silencer via ctypes.** Same pattern as `~/tools/whisper/dictate.py`. Must run before `import sounddevice`, otherwise the JACK/ALSA log spam returns.
+- **Typed keystrokes, not clipboard paste.** `paste_text()` calls `xdotool type` on X11 or `ydotool type` on Wayland, matching the companion whisper-input's proven path. We tried clipboard+Ctrl+V first; it broke in two real apps simultaneously — Claude Code (CLI in a terminal) binds Ctrl+V to paste-image and reports "no image found" on text clipboards, and Signal Desktop (Electron) silently ignored synthetic Ctrl+V from xdotool. Typing avoids both. Parakeet transcripts are short enough that 8 ms/char is unnoticeable. `xclip` / `wl-copy` are no longer required.
+- **Threading model.** `Recorder.start()` / `.stop()` own a lock around `_active` / `_stream` / `_frames`. `_transcribe_and_paste` runs on its own daemon thread so the hotkey loop stays responsive (and so consecutive hold-release cycles aren't serialised on inference).
+- **Min utterance guard.** Anything under 200 ms of audio is treated as an accidental bounce and dropped without hitting the model. Step-4 polish will replace this with a frame-RMS VAD.
+- **SIGHUP reload model is preserved.** `run_daemon()` loads the model once, then runs `hotkey_loop()` inside a `while not stop_event` loop. SIGHUP sets `reload_event`, the hotkey loop returns, the outer loop re-reads `config.json`, re-opens the mic, re-enumerates keyboards, and re-enters. Changing `model` in config requires a full restart — noted intentionally; document this if it surprises a user.
+- **CLI bypass for hot paths.** `_COMMANDS` dispatch happens before `ParakeetASR` is touched. Keep it that way: no top-level `import nemo` anywhere, or `yap devices` starts taking 3 s.
+
+## Config
+
+`~/.config/yap/config.json`, merged over `DEFAULTS` at startup. Recognised keys:
+
+- `microphone`: substring match against `sd.query_devices` names. `null` = system default.
+- `hotkey`: evdev `KEY_*` name (e.g. `KEY_RIGHTCTRL`, `KEY_F13`). Single key, no combos. Default is `KEY_RIGHTCTRL`.
+- `paste`: `"type"` (only supported value in v1).
+- `model`: HF model id; defaults to `nvidia/parakeet-tdt-0.6b-v2`.
+- `device`: `"cpu"` (default — ~130 ms on a 3 s clip on 14900KF, leaves VRAM free for ComfyUI/Flux) or `"cuda"` (~32 ms but ~5 GB VRAM including activations). Changing requires daemon restart, not SIGHUP reload.
+
+Unknown keys are dropped silently during merge. JSON parse errors fall back to defaults with a warning on stderr.
+
+## Hotkey collisions — watch out
+
+Default is `KEY_RIGHTCTRL`: a single modifier-class key with no menu-activation behavior and no AltGr dead-key emission. The earlier default `KEY_RIGHTALT` was abandoned — a lone Alt tap (press + release with no combined key) activates the menu bar in Electron apps (Signal, Slack, VS Code, Discord), so after yap released the hotkey and started typing, menu focus was already on the menu bar and each typed character became a menu accelerator instead of text. Do not suggest Alt-family keys. Safer alternates on keyboards that have them: `KEY_F13`–`KEY_F24`, or a dedicated macro key. v1 does not `grab()` the device to suppress pass-through — that's a polish-step item.
+
+## Known gaps (do not fix unprompted)
+
+- No single-instance lock yet; two daemons can fight over the mic.
+- No VAD or trailer-hallucination scrub — step-4 polish.
+- No continuation-space heuristic (auto-prepend " " when the prior paste was <15 s ago and the new transcript starts with a letter).
+- No device `grab()` — the hotkey still passes through to the focused window, which matters for keys like `KEY_RIGHTALT` (AltGr). Pick a function key to avoid it for now.
+- CLI has no `yap status` — `systemctl --user status yap` handles that.
+
+## Dependencies
+
+Approved, no need to ask: `nemo_toolkit[asr]`, `sounddevice`, `numpy`, `evdev`. Ask before adding anything else (including `pynput` — we do not need it, `xdotool`/`ydotool` synthesise keystrokes directly). System tools: `xdotool` on X11, `ydotool` on Wayland.

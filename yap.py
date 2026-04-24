@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""
+yap — Linux push-to-talk dictation daemon.
+
+Hold the configured hotkey, speak, release. A Parakeet-TDT model transcribes
+on CUDA and the result is typed into the focused window via xdotool/ydotool.
+Designed to run alongside ~/tools/whisper/dictate.py on a different hotkey.
+
+Step-1 skeleton: config + evdev hotkey + sounddevice capture + Parakeet
+inference + synthetic typing. CLI subcommands, systemd, VAD, trailer scrub,
+and single-instance locking are intentionally deferred.
+"""
+
+from __future__ import annotations
+
+import os
+# Silence ALSA/JACK chatter before any audio import.
+os.environ.setdefault("JACK_NO_START_SERVER", "1")
+import ctypes
+_ALSA_HANDLER = ctypes.CFUNCTYPE(
+    None, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p,
+)
+def _silence_alsa(filename, line, function, err, fmt):  # noqa: D401
+    pass
+_alsa_cb = _ALSA_HANDLER(_silence_alsa)
+try:
+    ctypes.cdll.LoadLibrary("libasound.so.2").snd_lib_error_set_handler(_alsa_cb)
+except OSError:
+    pass
+
+import json
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import sounddevice as sd
+import evdev
+from evdev import ecodes
+
+# --- Config ----------------------------------------------------------------
+
+CONFIG_PATH = Path.home() / ".config" / "yap" / "config.json"
+TARGET_RATE = 16000  # Parakeet expects 16 kHz mono float32.
+MIN_UTTERANCE_SEC = 0.2  # Anything shorter than this is treated as a bounce.
+
+DEFAULTS: dict = {
+    "microphone": None,                 # substring match against sd.query_devices; null = default.
+    "hotkey": "KEY_RIGHTCTRL",          # evdev KEY_* name. Single key, press-and-hold.
+    "paste": "type",                    # "type" only in v1 (xdotool/ydotool type).
+    "model": "nvidia/parakeet-tdt-0.6b-v2",
+    "device": "cpu",                    # "cpu" or "cuda". CPU ≈ 130 ms / 3 s on 14900KF; frees VRAM.
+}
+
+
+def load_config() -> dict:
+    cfg = DEFAULTS.copy()
+    if CONFIG_PATH.exists():
+        try:
+            user = json.loads(CONFIG_PATH.read_text())
+            cfg.update({k: v for k, v in user.items() if k in DEFAULTS})
+        except json.JSONDecodeError as e:
+            print(f"yap: config parse error ({e}); using defaults", file=sys.stderr)
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    """Atomic JSON write. Unknown keys are dropped to avoid silently persisting typos."""
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    clean = {k: cfg[k] for k in DEFAULTS if k in cfg}
+    tmp = CONFIG_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(clean, indent=2) + "\n")
+    tmp.replace(CONFIG_PATH)
+
+
+# --- Session + typing -----------------------------------------------------
+
+def detect_session() -> str:
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return "wayland"
+    if os.environ.get("DISPLAY"):
+        return "x11"
+    return "unknown"
+
+
+def paste_text(session: str, text: str) -> None:
+    # Types the transcript as synthetic keystrokes. Matches dictate.py's path
+    # because clipboard+Ctrl+V breaks in apps that intercept Ctrl+V (Claude
+    # Code binds it to paste-image; Signal Desktop ignores synthetic Ctrl+V).
+    if session == "wayland":
+        subprocess.run(["ydotool", "type", "--", text], check=False)
+    else:
+        subprocess.run(
+            ["xdotool", "type", "--delay", "8", "--clearmodifiers", "--", text],
+            check=False,
+        )
+
+
+# --- Audio capture ---------------------------------------------------------
+
+def find_mic(name_substr: str | None) -> tuple[int | None, int, str]:
+    """Return (device_index_or_None, native_sample_rate, device_name)."""
+    devices = sd.query_devices()
+    if name_substr:
+        needle = name_substr.lower()
+        for i, d in enumerate(devices):
+            if d["max_input_channels"] > 0 and needle in d["name"].lower():
+                return i, int(d["default_samplerate"]), d["name"]
+        print(f"yap: mic substring {name_substr!r} not found; using default", file=sys.stderr)
+    default_idx = sd.default.device[0]
+    if default_idx is None or default_idx < 0:
+        # No default; grab the first input-capable device.
+        for i, d in enumerate(devices):
+            if d["max_input_channels"] > 0:
+                return i, int(d["default_samplerate"]), d["name"]
+        raise RuntimeError("no input-capable audio devices found")
+    d = devices[default_idx]
+    return default_idx, int(d["default_samplerate"]), d["name"]
+
+
+def resample_to_16k(audio_f32: np.ndarray, src_rate: int) -> np.ndarray:
+    audio_f32 = audio_f32.astype(np.float32, copy=False).flatten()
+    if src_rate == TARGET_RATE:
+        return audio_f32
+    n_out = int(len(audio_f32) * TARGET_RATE / src_rate)
+    if n_out <= 0:
+        return np.zeros(0, dtype=np.float32)
+    idx = np.linspace(0, len(audio_f32) - 1, n_out, dtype=np.float64)
+    return np.interp(idx, np.arange(len(audio_f32), dtype=np.float64), audio_f32).astype(np.float32)
+
+
+class Recorder:
+    """Thread-safe single-channel rolling capture driven by hotkey press/release."""
+
+    def __init__(self, mic_idx: int | None, mic_rate: int):
+        self.mic_idx = mic_idx
+        self.mic_rate = mic_rate
+        self._stream: sd.InputStream | None = None
+        self._frames: list[np.ndarray] = []
+        self._active = False
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        with self._lock:
+            if self._active:
+                return
+            self._frames = []
+            self._active = True
+
+            def cb(indata, _frames, _time_info, status):
+                if status:
+                    print(f"yap: audio status {status}", file=sys.stderr)
+                if self._active:
+                    self._frames.append(indata.copy())
+
+            self._stream = sd.InputStream(
+                device=self.mic_idx, samplerate=self.mic_rate,
+                channels=1, dtype="float32", callback=cb,
+            )
+            self._stream.start()
+
+    def stop(self) -> np.ndarray | None:
+        with self._lock:
+            if not self._active:
+                return None
+            self._active = False
+            stream, self._stream = self._stream, None
+            frames = self._frames
+            self._frames = []
+        if stream is not None:
+            try:
+                stream.stop(); stream.close()
+            except Exception:
+                pass
+        if not frames:
+            return None
+        audio = np.concatenate(frames).flatten().astype(np.float32)
+        return resample_to_16k(audio, self.mic_rate)
+
+
+# --- ASR model -------------------------------------------------------------
+
+class ParakeetASR:
+    """Wrap nemo_toolkit[asr] Parakeet-TDT. Accepts 16 kHz float32 numpy arrays."""
+
+    def __init__(self, model_name: str, device: str = "cpu"):
+        t0 = time.time()
+        print(f"yap: loading {model_name} on {device}...", flush=True)
+        import nemo.collections.asr as nemo_asr  # heavy import, deferred
+        import torch
+
+        # map_location at load-time avoids a transient CUDA allocation when we
+        # ultimately want CPU. (NeMo otherwise defaults to cuda when available.)
+        self.model = nemo_asr.models.ASRModel.from_pretrained(
+            model_name, map_location=device,
+        )
+        self.model = self.model.to(device)
+        self.model.eval()
+        load_ms = (time.time() - t0) * 1000
+        print(f"yap: loaded in {load_ms:.0f} ms; warming...", flush=True)
+
+        # Warm with 0.5 s of silence so first real utterance hits steady-state
+        # (JITs CUDA kernels on gpu; primes OpenMP thread pool + mkldnn on cpu).
+        silence = np.zeros(int(0.5 * TARGET_RATE), dtype=np.float32)
+        w0 = time.time()
+        self.transcribe(silence)
+        print(f"yap: warmup {((time.time() - w0) * 1000):.0f} ms", flush=True)
+
+    def transcribe(self, audio_16k_f32: np.ndarray) -> str:
+        # NeMo ≥1.18 accepts a list of numpy arrays directly via positional arg.
+        out = self.model.transcribe([audio_16k_f32], batch_size=1, verbose=False)
+        # Some versions return (hyps, all_hyp); normalise.
+        if isinstance(out, tuple):
+            out = out[0]
+        if not out:
+            return ""
+        first = out[0]
+        if hasattr(first, "text"):
+            return (first.text or "").strip()
+        return str(first).strip()
+
+
+# --- Hotkey loop (evdev) ---------------------------------------------------
+
+def _enumerate_keyboards() -> list[evdev.InputDevice]:
+    keyboards: list[evdev.InputDevice] = []
+    for path in evdev.list_devices():
+        try:
+            d = evdev.InputDevice(path)
+        except (PermissionError, OSError):
+            continue
+        caps = d.capabilities().get(ecodes.EV_KEY, [])
+        # A "real" keyboard has at least letters + Enter; skips mice/gamepads.
+        if ecodes.KEY_A in caps and ecodes.KEY_ENTER in caps:
+            keyboards.append(d)
+        else:
+            d.close()
+    return keyboards
+
+
+def _transcribe_and_paste(audio: np.ndarray, asr: ParakeetASR, session: str) -> None:
+    t0 = time.time()
+    try:
+        text = asr.transcribe(audio)
+    except Exception as e:
+        print(f"yap: transcription error: {e}", file=sys.stderr)
+        return
+    infer_ms = (time.time() - t0) * 1000
+    dur_ms = len(audio) / TARGET_RATE * 1000
+    if not text:
+        print(f"yap: [{infer_ms:.0f} ms / {dur_ms:.0f} ms audio] (no speech)")
+        return
+    print(f"yap: [{infer_ms:.0f} ms / {dur_ms:.0f} ms audio] {text}")
+    p0 = time.time()
+    paste_text(session, text)
+    paste_ms = (time.time() - p0) * 1000
+    print(f"yap: paste {paste_ms:.0f} ms")
+
+
+def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
+                session: str, stop_event: threading.Event,
+                reload_event: threading.Event) -> None:
+    hotkey_code = getattr(ecodes, hotkey_name, None)
+    if hotkey_code is None:
+        print(f"yap: unknown hotkey {hotkey_name!r}", file=sys.stderr)
+        sys.exit(2)
+
+    # Tracked by path so we can cheaply diff against a fresh enumeration.
+    watched: dict[str, evdev.InputDevice] = {}
+    sel = selectors.DefaultSelector()
+
+    def _register(d: evdev.InputDevice) -> None:
+        watched[d.path] = d
+        sel.register(d, selectors.EVENT_READ)
+
+    def _drop(dev: evdev.InputDevice, reason: str = "") -> None:
+        try: sel.unregister(dev)
+        except (KeyError, ValueError): pass
+        watched.pop(dev.path, None)
+        try: dev.close()
+        except Exception: pass
+        if reason:
+            print(f"yap: dropped {dev.path} ({reason})", file=sys.stderr)
+
+    for d in _enumerate_keyboards():
+        _register(d)
+    if not watched:
+        print(
+            "yap: no readable keyboard devices found on /dev/input.\n"
+            "     Add yourself to the 'input' group:\n"
+            "       sudo usermod -aG input $USER && newgrp input\n"
+            "     (or log out and back in).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    print(
+        f"yap: watching {len(watched)} keyboard device(s) for {hotkey_name}. "
+        f"Hold to dictate. SIGHUP to reload, Ctrl+C to quit.",
+        flush=True,
+    )
+
+    # Re-scan /dev/input periodically so keyboards that come back (tri-mode
+    # BT kb switching between machines, USB unplug/replug) get re-registered
+    # without a manual reload. Cheap path: listdir (~μs) and only InputDevice()
+    # paths we don't already have open. Full enumeration of ~28 event nodes
+    # costs ~500 ms due to per-device ioctls, so never do it twice.
+    rescan_interval = 2.0
+    last_scan = time.monotonic()
+
+    pressed = False
+    try:
+        while not stop_event.is_set() and not reload_event.is_set():
+            now = time.monotonic()
+            if now - last_scan >= rescan_interval:
+                last_scan = now
+                # Cheap diff: evdev.list_devices() is a readdir of /dev/input,
+                # so the hot path when nothing changed is ~μs.
+                new_paths = [p for p in evdev.list_devices() if p not in watched]
+                for path in new_paths:
+                    try:
+                        d = evdev.InputDevice(path)
+                    except (PermissionError, OSError):
+                        continue
+                    caps = d.capabilities().get(ecodes.EV_KEY, [])
+                    if ecodes.KEY_A in caps and ecodes.KEY_ENTER in caps:
+                        _register(d)
+                        print(f"yap: picked up {d.path} ({d.name})", flush=True)
+                    else:
+                        d.close()
+            for key, _ in sel.select(timeout=0.2):
+                dev: evdev.InputDevice = key.fileobj  # type: ignore[assignment]
+                try:
+                    events = list(dev.read())
+                except BlockingIOError:
+                    continue
+                except OSError as e:
+                    # Device vanished (USB unplug, BT sleep, laptop lid): drop it.
+                    _drop(dev, str(e))
+                    continue
+                for ev in events:
+                    if ev.type != ecodes.EV_KEY or ev.code != hotkey_code:
+                        continue
+                    if ev.value == 1 and not pressed:
+                        pressed = True
+                        recorder.start()
+                    elif ev.value == 0 and pressed:
+                        pressed = False
+                        audio = recorder.stop()
+                        if audio is None or len(audio) < int(MIN_UTTERANCE_SEC * TARGET_RATE):
+                            print("yap: (too short)")
+                            continue
+                        threading.Thread(
+                            target=_transcribe_and_paste,
+                            args=(audio, asr, session),
+                            daemon=True,
+                        ).start()
+                    # ev.value == 2 is autorepeat; ignore.
+    finally:
+        # If the hotkey was held when we were asked to reload/quit, make sure
+        # the audio stream is torn down so we can reopen it cleanly.
+        if pressed:
+            recorder.stop()
+        for d in list(watched.values()):
+            try: d.close()
+            except Exception: pass
+
+
+# --- CLI subcommands -------------------------------------------------------
+
+def cmd_devices() -> int:
+    """List input-capable audio devices so the user can pick a substring for `yap mic`."""
+    devices = sd.query_devices()
+    default_in = sd.default.device[0]
+    print(f"{'idx':>4} {'rate':>7}  name")
+    for i, d in enumerate(devices):
+        if d["max_input_channels"] <= 0:
+            continue
+        tag = "  *" if i == default_in else "   "
+        print(f"{i:>4} {int(d['default_samplerate']):>7}{tag}{d['name']}")
+    print("\n* = current system default input.")
+    return 0
+
+
+def cmd_mic(args: list[str]) -> int:
+    cfg = load_config()
+    if not args:
+        print(cfg["microphone"] if cfg["microphone"] is not None else "(default)")
+        return 0
+    name = " ".join(args).strip()
+    cfg["microphone"] = name or None
+    save_config(cfg)
+    idx, rate, matched = find_mic(cfg["microphone"])
+    print(f"yap: microphone = {cfg['microphone']!r}  (matches [{idx}] {matched} @ {rate} Hz)")
+    _hint_reload()
+    return 0
+
+
+def cmd_hotkey(args: list[str]) -> int:
+    cfg = load_config()
+    if not args:
+        print(cfg["hotkey"])
+        return 0
+    key = args[0].upper()
+    if not key.startswith("KEY_"):
+        key = "KEY_" + key
+    if not hasattr(ecodes, key):
+        print(f"yap: unknown hotkey {key!r}", file=sys.stderr)
+        print("yap: list candidates with:  "
+              "python -c 'from evdev import ecodes; "
+              "print(\"\\n\".join(n for n in dir(ecodes) if n.startswith(\"KEY_\")))'",
+              file=sys.stderr)
+        return 2
+    cfg["hotkey"] = key
+    save_config(cfg)
+    print(f"yap: hotkey = {key}")
+    _hint_reload()
+    return 0
+
+
+def cmd_logs(args: list[str]) -> int:
+    cmd = ["journalctl", "--user", "-u", "yap"]
+    cmd += args if args else ["-n", "200", "-f"]
+    os.execvp("journalctl", cmd)
+
+
+def cmd_restart(_args: list[str]) -> int:
+    os.execvp("systemctl", ["systemctl", "--user", "restart", "yap"])
+
+
+def cmd_help(_args: list[str]) -> int:
+    print(
+        "yap — push-to-talk dictation daemon\n"
+        "\n"
+        "Usage:\n"
+        "  yap                      run the daemon (use this under systemd)\n"
+        "  yap devices              list input-capable audio devices\n"
+        "  yap mic [SUBSTRING]      show or set microphone (empty = system default)\n"
+        "  yap hotkey [KEY_NAME]    show or set hotkey (e.g. KEY_RIGHTALT, KEY_F13)\n"
+        "  yap logs [journalctl-args]   follow the systemd user unit journal\n"
+        "  yap restart              systemctl --user restart yap\n"
+        "  yap help                 this message\n"
+        "\n"
+        f"Config: {CONFIG_PATH}\n"
+        "Reload without restarting the model:  systemctl --user reload yap  "
+        "(or `kill -HUP <pid>`)\n"
+    )
+    return 0
+
+
+def _hint_reload() -> None:
+    if _systemd_unit_active():
+        print("yap: run `systemctl --user reload yap` to apply without restarting the model.")
+    else:
+        print("yap: send SIGHUP to the running daemon to apply (or just restart it).")
+
+
+def _systemd_unit_active() -> bool:
+    try:
+        r = subprocess.run(
+            ["systemctl", "--user", "is-active", "yap"],
+            capture_output=True, text=True, timeout=0.5,
+        )
+        return r.stdout.strip() == "active"
+    except Exception:
+        return False
+
+
+# --- Daemon ----------------------------------------------------------------
+
+def run_daemon(_args: list[str]) -> int:
+    session = detect_session()
+    required_tools = ("ydotool",) if session == "wayland" else ("xdotool",)
+    missing = [t for t in required_tools if not shutil.which(t)]
+    if missing:
+        print(f"yap: missing required tools: {' '.join(missing)}", file=sys.stderr)
+        return 2
+
+    print(f"yap: session={session} config={CONFIG_PATH}", flush=True)
+
+    # Model is loaded exactly once; SIGHUP reload re-reads mic + hotkey only.
+    # Changing `model` or `device` in the config requires a full restart.
+    cfg = load_config()
+    if cfg["device"] not in ("cpu", "cuda"):
+        print(f"yap: invalid device {cfg['device']!r}; use 'cpu' or 'cuda'", file=sys.stderr)
+        return 2
+    asr = ParakeetASR(cfg["model"], device=cfg["device"])
+
+    stop_event = threading.Event()
+    reload_event = threading.Event()
+    signal.signal(signal.SIGINT, lambda *_: stop_event.set())
+    signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
+    signal.signal(signal.SIGHUP, lambda *_: reload_event.set())
+
+    while not stop_event.is_set():
+        cfg = load_config()
+        mic_idx, mic_rate, mic_name = find_mic(cfg["microphone"])
+        print(f"yap: mic [{mic_idx}] {mic_name} @ {mic_rate} Hz", flush=True)
+        recorder = Recorder(mic_idx, mic_rate)
+        hotkey_loop(cfg["hotkey"], recorder, asr, session, stop_event, reload_event)
+        if reload_event.is_set():
+            reload_event.clear()
+            print("yap: SIGHUP — reloading config", flush=True)
+    return 0
+
+
+# --- Entry point -----------------------------------------------------------
+
+_COMMANDS = {
+    "devices": lambda a: cmd_devices(),
+    "mic": cmd_mic,
+    "hotkey": cmd_hotkey,
+    "logs": cmd_logs,
+    "restart": cmd_restart,
+    "help": cmd_help,
+    "-h": cmd_help,
+    "--help": cmd_help,
+}
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    if not argv:
+        sys.exit(run_daemon(argv))
+    cmd, rest = argv[0], argv[1:]
+    handler = _COMMANDS.get(cmd)
+    if handler is None:
+        print(f"yap: unknown command {cmd!r}. Try `yap help`.", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(handler(rest) or 0)
+
+
+if __name__ == "__main__":
+    main()
