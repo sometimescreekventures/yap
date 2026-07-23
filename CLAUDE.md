@@ -6,7 +6,7 @@ Guidance for Claude Code when working on this repo.
 
 Linux push-to-talk dictation daemon. Hold the configured hotkey, speak, release — Parakeet-TDT-0.6B-v2 transcribes and the result is typed into the focused window via `xdotool type` (X11) or `ydotool type` (Wayland). Coexists with `~/tools/whisper/dictate.py` (Super+Space, faster-whisper). Yap runs on a different hotkey; **do not modify anything under `~/tools/whisper/`**.
 
-Single-file implementation in `yap.py`, plus pure-logic tests in `tests/` (no CI). Run them with `python3 -m pytest tests/` — anaconda's python has pytest, and `tests/conftest.py` stubs `sounddevice`/`evdev` in `sys.modules` before `import yap`, so no audio stack, hardware, or nemo import is touched (the suite runs in ~0.2 s; `pytest` is deliberately **not** in the yap venv). Steps 1–3 of the build order are done (skeleton + CLI + SIGHUP reload + installer + systemd unit). Hot-plug of keyboards is handled in-loop. Frame-RMS VAD landed 2026-05-14; transcript edge cleanup (hallucination scrub), continuation spacing, and the meeting recorder engine landed 2026-07-23. **Still deferred — do not implement unprompted**: single-instance lock, `grab()` to suppress hotkey passthrough.
+Implementation is `yap.py` (daemon + CLI) plus `yap_tray.py` (tray icon — deliberately a second file: it runs on **system** python, see the Tray section) and pure-logic tests in `tests/` (no CI). Run them with `python3 -m pytest tests/` — anaconda's python has pytest, and `tests/conftest.py` stubs `sounddevice`/`evdev` in `sys.modules` before `import yap`, so no audio stack, hardware, or nemo import is touched (the suite runs in ~0.2 s; `pytest` is deliberately **not** in the yap venv). Steps 1–3 of the build order are done (skeleton + CLI + SIGHUP reload + installer + systemd unit). Hot-plug of keyboards is handled in-loop. Frame-RMS VAD landed 2026-05-14; transcript edge cleanup (hallucination scrub), continuation spacing, and the meeting recorder engine landed 2026-07-23. **Still deferred — do not implement unprompted**: single-instance lock, `grab()` to suppress hotkey passthrough.
 
 ## Running
 
@@ -22,9 +22,13 @@ All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `
 - `yap` — run the daemon (what systemd invokes).
 - `yap devices` — list input-capable audio devices with the system default flagged.
 - `yap mic [SUBSTRING]` — show current, or set and verify the substring matches a device.
-- `yap hotkey [KEY_NAME]` — show current, or validate + set. Bare names like `F13` auto-prepend `KEY_`.
+- `yap hotkey [ACTION] [KEY_NAME|none]` — per-action hotkeys (`dictate`, `meeting`). No args = show all. `yap hotkey KEY_F13` (no action) sets `dictate` for pre-map compatibility. Bare names like `F13` auto-prepend `KEY_`; collisions across actions are refused; `dictate` can't be unbound.
 - `yap meeting [toggle]` — start/stop a meeting recording on the running daemon (reads the status file, checks pid liveness, sends SIGUSR1, waits for the state flip to confirm and print paths).
 - `yap meeting status` — whether a meeting is recording; if so, elapsed `hh:mm:ss` + file paths. Clear one-line error (exit 1) when no daemon is running.
+- `yap status` — one-screen daemon overview from the status file: pid/version/channel, mic, hotkey bindings, dictating flag, meeting state, pending update. Same no-daemon error/exit 1.
+- `yap version` — running version tag (else short SHA) + update channel.
+- `yap update [--check|--auto]` — apply (or just report) the channel's release. `--auto` is the quiet timer mode.
+- `yap channel [bark|growl]` — show or switch the update channel.
 - `yap logs [journalctl-args]` — `execvp`s into `journalctl --user -u yap`.
 - `yap restart` — `execvp`s into `systemctl --user restart yap`.
 - `yap help` — usage.
@@ -33,7 +37,7 @@ All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `
 
 - **evdev, not pynput.** Chosen for X11 + Wayland parity with no DE coupling. Tradeoff: requires `input` group membership, and evdev has no built-in hot-plug (unlike XInput). `_enumerate_keyboards()` filters to devices whose `EV_KEY` capabilities include both `KEY_A` and `KEY_ENTER`, which skips mice / gamepads. The `selectors` loop watches all of them because laptops + external keyboards each present their own event device.
 - **Hot-plug handling.** The hotkey loop does a `readdir` of `/dev/input` every 2 s and compares paths against the currently-watched set. New paths get the full capability check (~1 ms of ioctls per device) and are registered. Devices that vanish mid-read raise `OSError: ENODEV`, which is caught and the device is dropped from the selector cleanly. Steady-state cost of the scan when nothing changes is ~66 μs (a readdir + a set diff — no ioctls). A tri-mode Bluetooth keyboard switching between machines triggers drop/pickup with ≤2 s latency and no manual reload.
-- **Single key, press-and-hold.** `ev.value == 1` is key-down, `0` is key-up, `2` is autorepeat (ignored). No combos in v1.
+- **Single keys, per-action dispatch.** `ev.value == 1` is key-down, `0` is key-up, `2` is autorepeat (ignored). No combos. The hotkey loop looks events up in a keycode→action map: `dictate` is press-and-hold; `meeting` is a tap action firing on key-up (so holds can't autorepeat-toggle) that reuses the SIGUSR1 toggle path. `dictate_lock` (tap-to-start/tap-to-stop hands-free dictation) is designed in `docs/specs/2026-07-23-linux-product-design.md` but **deferred — do not implement unprompted**.
 - **Audio sample rate.** `find_mic()` opens the stream at the mic's *native* sample rate, not 16 kHz. The Yeti X rejects forced 16 kHz and crashes the stream. Resampling to 16 kHz happens in `resample_to_16k()` via `np.interp` after the stream closes. Cheap enough (~1 ms for a 3 s clip) that torch-resample isn't worth the dep.
 - **Model API.** `nemo_asr.ASRModel.transcribe([ndarray], batch_size=1, verbose=False)` is used in NeMo ≥1.18. In some versions it returns `(hyps, all_hyp)`; the wrapper normalises that. Each hypothesis has `.text`; older versions returned plain strings — both are handled.
 - **Warmup.** 0.5 s of silence is transcribed at startup so the CUDA kernels are JIT'd before the first real utterance. This is ~the single biggest latency win vs. cold inference on Parakeet-TDT. Don't remove it.
@@ -51,7 +55,7 @@ All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `
 
 Ported from blurt's `MeetingRecorder` (see `~/tools/blurt/docs/superpowers/specs/2026-06-04-meeting-recorder-design.md`). Long-form capture → chunked live transcript, toggled by **SIGUSR1** to the daemon — day-to-day via `yap meeting` / `yap meeting status`. Output pair `~/Documents/yap-meetings/YYYY-MM-DD-HH-MM-meeting.{wav,txt}`, `-2`/`-3` suffixes if the same minute repeats.
 
-- **Status file.** The daemon writes `$XDG_RUNTIME_DIR/yap/status.json` (fallback `/tmp/yap-$UID/status.json`): `{pid, meeting_active, meeting_started_at, wav_path, txt_path}`. Written at daemon start and on every meeting state change (atomic tmp+rename), removed on clean exit; the CLI treats a dead pid as no-daemon, so stale files are harmless. The runtime dir is created by the daemon — `install.sh` needs nothing.
+- **Status file.** The daemon writes `$XDG_RUNTIME_DIR/yap/status.json` (fallback `/tmp/yap-$UID/status.json`) — its one outward-facing contract, read by `yap status`, `yap meeting …`, and the tray: `{pid, version, mic, hotkeys, dictating, update, meeting_active, meeting_started_at, wav_path, txt_path}`. Written at daemon start, per reload cycle, on dictation press/release, and on every meeting state change (atomic tmp+rename); removed on clean exit; the CLI treats a dead pid as no-daemon, so stale files are harmless. Daemon-side state feeding it lives in the module-level `STATUS` dict; `version` is the highest `v*` tag at HEAD (else short SHA), process-cached in `current_version()`. The runtime dir is created by the daemon — `install.sh` needs nothing.
 
 - **Threading.** `sounddevice.InputStream` callback pushes blocks onto a `queue.Queue`; one worker thread drains it, streams int16 PCM to the WAV, and accumulates `MEETING_CHUNK_SEC` (30 s) chunks. Per chunk: `resample_to_16k` → `buffer_peak_rms` vs `silence_rms` (silent chunks skipped) → `asr.transcribe` → `cleanup()` → append `[hh:mm:ss] text` line (stamp = chunk start offset; silent chunks still advance the clock). `stop()` drains + transcribes the final partial chunk, writes a `— ended HH:MM, duration hh:mm:ss —` footer, and `xdg-open`s the transcript (fire-and-forget).
 - **Crash safety.** The WAV header is hand-written (44-byte PCM16 mono, `_wav_header()`), *not* the stdlib `wave` module: `wave` only fixes up length fields on `close()`, so a crash would leave a 0-length header. We re-patch the header at every chunk flush — `kill -9` mid-meeting loses at most ~30 s of header accounting and both the WAV and the partial transcript stay readable. The txt is opened in append mode per write.
@@ -65,7 +69,7 @@ Ported from blurt's `MeetingRecorder` (see `~/tools/blurt/docs/superpowers/specs
 `~/.config/yap/config.json`, merged over `DEFAULTS` at startup. Recognised keys:
 
 - `microphone`: substring match against `sd.query_devices` names. `null` = system default.
-- `hotkey`: evdev `KEY_*` name (e.g. `KEY_RIGHTCTRL`, `KEY_F13`). Single key, no combos. Default is `KEY_RIGHTCTRL`.
+- `hotkeys`: per-action map of evdev `KEY_*` names (single keys, no combos), all SIGHUP-reloadable. Actions: `dictate` (press-and-hold, default `KEY_RIGHTCTRL`, cannot be null) and `meeting` (tap on key-up toggles the meeting recorder, default `null` = unbound). Unknown actions are dropped with a warning; a key bound to two actions is a collision — dictate wins, the other is unbound. Legacy flat `hotkey` is still read as `hotkeys.dictate` (explicit map wins); it migrates out of the file on the next `yap hotkey` save. `merge_hotkeys()` / `hotkey_code_map()` are the pure, tested pieces.
 - `paste`: `"type"` (only supported value in v1).
 - `model`: HF model id; defaults to `nvidia/parakeet-tdt-0.6b-v2`.
 - `device`: `"cpu"` (default — ~130 ms on a 3 s clip on 14900KF, leaves VRAM free for ComfyUI/Flux) or `"cuda"` (~32 ms but ~5 GB VRAM including activations). Changing requires daemon restart, not SIGHUP reload.
@@ -73,8 +77,21 @@ Ported from blurt's `MeetingRecorder` (see `~/tools/blurt/docs/superpowers/specs
 - `sound_start`: path or `null` (null = no start cue). Default `/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga`. SIGHUP-reloadable.
 - `sound_stop`: path or `null`. Default `/usr/share/sounds/freedesktop/stereo/message.oga`. SIGHUP-reloadable.
 - `sound_volume`: float 0.0–1.0, default `0.3`. Only applies when the player is `paplay` (canberra-gtk-play has no volume flag). SIGHUP-reloadable.
+- `update_channel`: `"bark"` (stable, default) or `"growl"` (beta). Unknown values warn and fall back to `bark`. SIGHUP-reloadable.
 
 Unknown keys are dropped silently during merge. JSON parse errors fall back to defaults with a warning on stderr.
+
+## Releases
+
+Ported from blurt's shout/mumble model (see `docs/specs/2026-07-23-linux-product-design.md`). Every release is an immutable `vX.Y.Z` annotated tag + a GitHub Release; two floating channel tags say what each channel runs: **`bark`** = stable (default), **`growl`** = beta. `./release.sh` (needs authenticated `gh`, clean `main` matching origin): bare/`--minor`/`--major` cuts a beta (tag + prerelease + move `growl`); `promote` re-points `bark` at `growl`'s commit and flips the release to latest — promotion never rebuilds; `status` shows both channels + unreleased count. `yap version` prints the running tag (else short SHA) and channel.
+
+## Self-update
+
+`yap update` resolves the configured channel tag to a SHA **once**, `git reset --hard`s to it, re-runs `install.sh` as the dependency-sync step (idempotent, ~2 s no-op when deps are unchanged), then `systemctl --user restart yap`. `yap update --check` reports only. Guards, all tested: dirty tree, not on `main`, missing channel tag ("cut a release first"), and meeting-in-progress (read from the status file; refuses rather than killing a recording). `sync_failed` leaves the tree on the new SHA with the error surfaced — manual recovery is rerunning `install.sh` or `git reset --hard` back. The daemon runs a background check at startup and writes the result into the status file's `update` slot (surfaced by `yap status` and the tray). Unattended mode: `yap-update.timer` (daily, `update --auto`) is installed by `install.sh` but **disabled by default** — auto-updating a keystroke-injecting daemon is an explicit opt-in (`systemctl --user enable --now yap-update.timer`).
+
+## Tray icon
+
+`yap_tray.py` runs on **`/usr/bin/python3`** (system python — PyGObject is a system dist-package the venv can't see, and the GTK main loop stays out of the audio daemon), under its own `yap-tray.service`. It must never `import yap`. Contracts: **read** = the status file polled at 2 Hz (icon states: idle / dictating / meeting / daemon-down, SVGs in `icons/` via `set_icon_theme_path`); **write** = shelling out to the `yap` CLI (`meeting`, `mic`, `hotkey`, `channel`, `update`) + `systemctl --user reload yap` — no bespoke IPC. Menu: meeting toggle with a live elapsed label, mic picker (parses `yap devices`), per-action hotkey pickers (keys bound to the other action are greyed), version line, blurt-style update item state machine, channel submenu, restart daemon, quit tray. Submenus rebuild on open so they reflect live state. Prerequisite (checked by `install.sh`, warned not installed): `gir1.2-ayatanaappindicator3-0.1`; without it (or gi at all) the module still imports — pure helpers are unit-tested on gi-less pythons — and `main()` exits 1 with the apt hint. GNOME renders it via the default-enabled ubuntu-appindicators extension.
 
 ## Hotkey collisions — watch out
 
@@ -83,8 +100,7 @@ Default is `KEY_RIGHTCTRL`: a single modifier-class key with no menu-activation 
 ## Known gaps (do not fix unprompted)
 
 - No single-instance lock yet; two daemons can fight over the mic.
-- No device `grab()` — the hotkey still passes through to the focused window, which matters for keys like `KEY_RIGHTALT` (AltGr). Pick a function key to avoid it for now.
-- CLI has no `yap status` — `systemctl --user status yap` handles that.
+- No device `grab()` — the hotkeys still pass through to the focused window, which matters for keys like `KEY_RIGHTALT` (AltGr). Pick function keys to avoid it for now.
 
 ## Dependencies
 

@@ -56,9 +56,15 @@ CONTINUATION_SEC = 15.0  # Back-to-back dictations within this window get a join
 MEETING_DIR = Path.home() / "Documents" / "yap-meetings"
 MEETING_CHUNK_SEC = 30.0  # Transcribe the meeting in fixed windows of this length.
 
+HOTKEY_ACTIONS = ("dictate", "meeting")  # dictate = press-and-hold; meeting = tap to toggle.
+UPDATE_CHANNELS = ("bark", "growl")      # bark = stable (default), growl = beta. Floating git tags.
+
 DEFAULTS: dict = {
     "microphone": None,                 # substring match against sd.query_devices; null = default.
-    "hotkey": "KEY_RIGHTCTRL",          # evdev KEY_* name. Single key, press-and-hold.
+    "hotkeys": {                        # evdev KEY_* name per action; null = unbound.
+        "dictate": "KEY_RIGHTCTRL",     #   hold to talk (the classic yap behavior).
+        "meeting": None,                #   tap to start/stop a meeting recording.
+    },
     "paste": "type",                    # "type" only in v1 (xdotool/ydotool type).
     "model": "nvidia/parakeet-tdt-0.6b-v2",
     "device": "cpu",                    # "cpu" or "cuda". CPU ≈ 130 ms / 3 s on 14900KF; frees VRAM.
@@ -68,17 +74,56 @@ DEFAULTS: dict = {
     "sound_start": "/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga",  # null = no start cue.
     "sound_stop": "/usr/share/sounds/freedesktop/stereo/message.oga",               # null = no stop cue.
     "sound_volume": 0.3,                # 0.0–1.0. Applied via paplay --volume; canberra has no volume flag.
+    "update_channel": "bark",           # "bark" (stable) or "growl" (beta). See release.sh.
 }
+
+
+def merge_hotkeys(user_hotkeys, legacy_hotkey) -> tuple[dict, list[str]]:
+    """Defaults ← user's per-action map ← legacy flat "hotkey" (as dictate).
+
+    Unknown actions are dropped; two actions bound to the same key is a
+    collision — dictate wins, the other action is unbound. Returns
+    (hotkeys, warnings)."""
+    hotkeys = dict(DEFAULTS["hotkeys"])
+    warnings: list[str] = []
+    if isinstance(user_hotkeys, dict):
+        for action, key in user_hotkeys.items():
+            if action in HOTKEY_ACTIONS:
+                hotkeys[action] = key
+            else:
+                warnings.append(f"unknown hotkey action {action!r} ignored")
+    if legacy_hotkey is not None:
+        # Pre-hotkeys-map configs; the explicit map wins if both are present.
+        if not (isinstance(user_hotkeys, dict) and "dictate" in user_hotkeys):
+            hotkeys["dictate"] = legacy_hotkey
+    for action in HOTKEY_ACTIONS:
+        if action == "dictate" or hotkeys[action] is None:
+            continue
+        if hotkeys[action] == hotkeys["dictate"]:
+            warnings.append(
+                f"hotkey collision: {action!r} and 'dictate' both bound to "
+                f"{hotkeys[action]}; unbinding {action!r}")
+            hotkeys[action] = None
+    return hotkeys, warnings
 
 
 def load_config() -> dict:
     cfg = DEFAULTS.copy()
+    user: dict = {}
     if CONFIG_PATH.exists():
         try:
             user = json.loads(CONFIG_PATH.read_text())
-            cfg.update({k: v for k, v in user.items() if k in DEFAULTS})
+            cfg.update({k: v for k, v in user.items() if k in DEFAULTS and k != "hotkeys"})
         except json.JSONDecodeError as e:
             print(f"yap: config parse error ({e}); using defaults", file=sys.stderr)
+            user = {}
+    cfg["hotkeys"], warnings = merge_hotkeys(user.get("hotkeys"), user.get("hotkey"))
+    for w in warnings:
+        print(f"yap: {w}", file=sys.stderr)
+    if cfg["update_channel"] not in UPDATE_CHANNELS:
+        print(f"yap: unknown update_channel {cfg['update_channel']!r}; "
+              f"using {DEFAULTS['update_channel']!r}", file=sys.stderr)
+        cfg["update_channel"] = DEFAULTS["update_channel"]
     return cfg
 
 
@@ -115,8 +160,38 @@ def paste_text(session: str, text: str) -> None:
 
 
 # --- Status file -----------------------------------------------------------
-# Written by the daemon so the CLI (`yap meeting …`) can find it and see
-# meeting state without touching the heavy import path.
+# Written by the daemon so the CLI (`yap status`, `yap meeting …`) and the
+# tray can see daemon state without touching the heavy import path. This file
+# is the daemon's one outward-facing contract.
+
+REPO_ROOT = Path(__file__).resolve().parent
+
+
+_version_cache: str | None = None
+
+
+def current_version() -> str:
+    """Highest v* tag at HEAD, else the short SHA. Cached for the process —
+    the running code can't change without a restart."""
+    global _version_cache
+    if _version_cache is None:
+        _version_cache = "unknown"
+        try:
+            r = subprocess.run(
+                ["git", "tag", "--points-at", "HEAD", "--sort=-v:refname", "--list", "v*"],
+                capture_output=True, text=True, cwd=REPO_ROOT, timeout=5)
+            tags = r.stdout.split()
+            if tags:
+                _version_cache = tags[0]
+            else:
+                r = subprocess.run(["git", "rev-parse", "--short", "HEAD"],
+                                   capture_output=True, text=True, cwd=REPO_ROOT, timeout=5)
+                if r.stdout.strip():
+                    _version_cache = r.stdout.strip()
+        except Exception:
+            pass
+    return _version_cache
+
 
 def _status_path() -> Path:
     run_dir = os.environ.get("XDG_RUNTIME_DIR")
@@ -124,18 +199,37 @@ def _status_path() -> Path:
     return base / "status.json"
 
 
-def write_status(meeting) -> None:
+# Daemon-side mutable state feeding the status file. Only the daemon process
+# touches this; the CLI reads the file.
+STATUS: dict = {
+    "meeting": None,      # MeetingRecorder | None
+    "mic": None,          # active mic name
+    "hotkeys": None,      # active hotkeys map
+    "dictating": False,   # hotkey currently held
+    "channel": None,      # active update_channel
+    "update": None,       # {"status", "version", "behind"} once the checker runs
+}
+
+
+def write_status() -> None:
     """Best-effort atomic write; daemon state must never depend on it."""
     try:
         p = _status_path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        active = bool(meeting is not None and meeting.is_active())
+        m = STATUS["meeting"]
+        active = bool(m is not None and m.is_active())
         data = {
             "pid": os.getpid(),
+            "version": current_version(),
+            "channel": STATUS["channel"],
+            "mic": STATUS["mic"],
+            "hotkeys": STATUS["hotkeys"],
+            "dictating": STATUS["dictating"],
+            "update": STATUS["update"],
             "meeting_active": active,
-            "meeting_started_at": meeting.started_at if active else None,
-            "wav_path": str(meeting.wav_path) if active else None,
-            "txt_path": str(meeting.txt_path) if active else None,
+            "meeting_started_at": m.started_at if active else None,
+            "wav_path": str(m.wav_path) if active else None,
+            "txt_path": str(m.txt_path) if active else None,
         }
         tmp = p.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data))
@@ -165,6 +259,109 @@ def read_status() -> dict | None:
     except (ProcessLookupError, PermissionError):
         return None
     return st
+
+
+# --- Self-update -----------------------------------------------------------
+# Ported from blurt: releases are channel tags (bark/growl); updating is
+# fetch tags -> resolve the channel tag to a SHA once -> reset --hard -> re-run
+# install.sh (idempotent, our dep-sync step) -> restart under systemd.
+
+def _git(args: list[str], timeout: float = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], capture_output=True, text=True,
+                          cwd=REPO_ROOT, timeout=timeout)
+
+
+def check_for_updates(channel: str) -> dict:
+    """Statuses: up_to_date | update_available | dirty | not_on_main | check_failed.
+    update_available carries target (SHA), version, behind."""
+    try:
+        if _git(["status", "--porcelain"]).stdout.strip():
+            return {"status": "dirty", "error": "local changes present"}
+        branch = _git(["symbolic-ref", "--short", "HEAD"]).stdout.strip()
+        if branch != "main":
+            return {"status": "not_on_main", "error": f"on branch {branch!r}, not main"}
+        fetch = _git(["fetch", "origin", "--tags", "--force"], timeout=60)
+        if fetch.returncode != 0:
+            return {"status": "check_failed", "error": fetch.stderr.strip() or "git fetch failed"}
+        r = _git(["rev-parse", "--verify", "--quiet", f"refs/tags/{channel}^{{commit}}"])
+        target = r.stdout.strip()
+        if r.returncode != 0 or not target:
+            return {"status": "check_failed",
+                    "error": f"channel tag {channel!r} not found — cut a release first"}
+        version_r = _git(["tag", "--points-at", target, "--sort=-v:refname", "--list", "v*"])
+        version = (version_r.stdout.split() or [target[:7]])[0]
+        if _git(["rev-parse", "HEAD"]).stdout.strip() == target:
+            return {"status": "up_to_date", "version": version, "behind": 0}
+        behind_r = _git(["rev-list", "--count", f"HEAD..{target}"])
+        behind = int(behind_r.stdout.strip() or 0) if behind_r.returncode == 0 else 0
+        return {"status": "update_available", "version": version,
+                "behind": behind, "target": target}
+    except Exception as e:
+        return {"status": "check_failed", "error": str(e)}
+
+
+def apply_update(check: dict) -> dict:
+    """Reset to the already-resolved SHA (immune to the tag moving mid-update),
+    then re-run install.sh as the dependency sync. Statuses: applied | sync_failed
+    | apply_failed."""
+    reset = _git(["reset", "--hard", check["target"]], timeout=60)
+    if reset.returncode != 0:
+        return {"status": "apply_failed", "error": reset.stderr.strip()}
+    global _version_cache
+    _version_cache = None  # HEAD moved
+    sync = subprocess.run(["bash", str(REPO_ROOT / "install.sh")],
+                          capture_output=True, text=True, cwd=REPO_ROOT, timeout=1800)
+    if sync.returncode != 0:
+        tail = "\n".join((sync.stderr or sync.stdout).splitlines()[-5:])
+        return {"status": "sync_failed",
+                "error": f"install.sh failed (tree is on {check['version']}):\n{tail}"}
+    return {"status": "applied", "version": check["version"]}
+
+
+def cmd_update(args: list[str]) -> int:
+    check_only = "--check" in args
+    auto = "--auto" in args
+    channel = load_config()["update_channel"]
+    chk = check_for_updates(channel)
+    if chk["status"] == "up_to_date":
+        print(f"yap: up to date ({chk['version']} · {channel})")
+        return 0
+    if chk["status"] != "update_available":
+        print(f"yap: update check: {chk['status']} — {chk.get('error', '')}", file=sys.stderr)
+        return 0 if auto else 1
+    print(f"yap: {chk['version']} available on {channel} ({chk['behind']} behind)"
+          if chk["behind"] else
+          f"yap: switch to {chk['version']} available on {channel}")
+    if check_only:
+        return 0
+    st = read_status()
+    if st is not None and st.get("meeting_active"):
+        print("yap: meeting recording in progress — not updating; try again after it stops",
+              file=sys.stderr)
+        return 0 if auto else 1
+    print(f"yap: updating to {chk['version']}…")
+    res = apply_update(chk)
+    if res["status"] != "applied":
+        print(f"yap: {res['status']}: {res['error']}", file=sys.stderr)
+        return 1
+    print(f"yap: now on {res['version']}")
+    if _systemd_unit_active():
+        print("yap: restarting daemon…")
+        subprocess.run(["systemctl", "--user", "restart", "yap"], check=False)
+    else:
+        print("yap: daemon not under systemd — restart it manually to load the new code")
+    return 0
+
+
+def _startup_update_check(channel: str) -> None:
+    """Background thread at daemon start: populate the status file's update
+    slot so `yap status` and the tray can show 'update available'."""
+    chk = check_for_updates(channel)
+    STATUS["update"] = {k: chk.get(k) for k in ("status", "version", "behind")}
+    write_status()
+    if chk["status"] == "update_available":
+        print(f"yap: update available: {chk['version']} on {channel} "
+              f"({chk['behind']} behind) — run `yap update`", flush=True)
 
 
 # --- Sound cues ------------------------------------------------------------
@@ -672,15 +869,31 @@ def _transcribe_and_paste(audio: np.ndarray, asr: ParakeetASR, session: str) -> 
     print(f"yap: paste {paste_ms:.0f} ms")
 
 
-def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
+def hotkey_code_map(hotkeys: dict) -> dict[int, str]:
+    """evdev keycode → action name. Unknown dictate key is fatal (the daemon
+    is useless without it); unknown keys on other actions warn and unbind."""
+    code_map: dict[int, str] = {}
+    for action in HOTKEY_ACTIONS:
+        name = hotkeys.get(action)
+        if name is None:
+            continue
+        code = getattr(ecodes, name, None)
+        if code is None:
+            if action == "dictate":
+                print(f"yap: unknown hotkey {name!r}", file=sys.stderr)
+                sys.exit(2)
+            print(f"yap: unknown {action} hotkey {name!r}; unbound", file=sys.stderr)
+            continue
+        code_map[code] = action
+    return code_map
+
+
+def hotkey_loop(hotkeys: dict, recorder: Recorder, asr: ParakeetASR,
                 session: str, silence_rms: float, cues: SoundCues,
                 meeting: MeetingRecorder, meeting_toggle: threading.Event,
                 stop_event: threading.Event,
                 reload_event: threading.Event) -> None:
-    hotkey_code = getattr(ecodes, hotkey_name, None)
-    if hotkey_code is None:
-        print(f"yap: unknown hotkey {hotkey_name!r}", file=sys.stderr)
-        sys.exit(2)
+    code_map = hotkey_code_map(hotkeys)
 
     # Tracked by path so we can cheaply diff against a fresh enumeration.
     watched: dict[str, evdev.InputDevice] = {}
@@ -711,9 +924,10 @@ def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
         )
         sys.exit(2)
 
+    bindings = ", ".join(f"{hotkeys[a]}={a}" for a in HOTKEY_ACTIONS if hotkeys.get(a))
     print(
-        f"yap: watching {len(watched)} keyboard device(s) for {hotkey_name}. "
-        f"Hold to dictate. SIGHUP to reload, Ctrl+C to quit.",
+        f"yap: watching {len(watched)} keyboard device(s); {bindings}. "
+        f"SIGHUP to reload, Ctrl+C to quit.",
         flush=True,
     )
 
@@ -737,7 +951,7 @@ def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
                     print("yap: can't start meeting while dictating", flush=True)
                 elif meeting.start(recorder.mic_idx, recorder.mic_rate, silence_rms):
                     cues.play_start()
-                write_status(meeting)
+                write_status()
             now = time.monotonic()
             if now - last_scan >= rescan_interval:
                 last_scan = now
@@ -766,8 +980,19 @@ def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
                     _drop(dev, str(e))
                     continue
                 for ev in events:
-                    if ev.type != ecodes.EV_KEY or ev.code != hotkey_code:
+                    if ev.type != ecodes.EV_KEY:
                         continue
+                    action = code_map.get(ev.code)
+                    if action is None:
+                        continue
+                    if action == "meeting":
+                        # Tap action: fire on key-up so a hold can't retrigger
+                        # via autorepeat. Reuses the SIGUSR1 toggle path (cues,
+                        # status file, mutual exclusion all live there).
+                        if ev.value == 0:
+                            meeting_toggle.set()
+                        continue
+                    # action == "dictate": press-and-hold.
                     if ev.value == 1 and not pressed:
                         if meeting.is_active():
                             # Shared mic: one InputStream per device.
@@ -776,10 +1001,14 @@ def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
                         pressed = True
                         recorder.start()
                         cues.play_start()
+                        STATUS["dictating"] = True
+                        write_status()
                     elif ev.value == 0 and pressed:
                         pressed = False
                         audio = recorder.stop()
                         cues.play_stop()
+                        STATUS["dictating"] = False
+                        write_status()
                         if audio is None or len(audio) < int(MIN_UTTERANCE_SEC * TARGET_RATE):
                             print("yap: (too short)")
                             continue
@@ -802,6 +1031,8 @@ def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
         # the audio stream is torn down so we can reopen it cleanly.
         if pressed:
             recorder.stop()
+            STATUS["dictating"] = False
+            write_status()
         for d in list(watched.values()):
             try: d.close()
             except Exception: pass
@@ -840,9 +1071,28 @@ def cmd_mic(args: list[str]) -> int:
 def cmd_hotkey(args: list[str]) -> int:
     cfg = load_config()
     if not args:
-        print(cfg["hotkey"])
+        for action in HOTKEY_ACTIONS:
+            print(f"{action:<8} {cfg['hotkeys'][action] or '(unbound)'}")
         return 0
-    key = args[0].upper()
+    # `yap hotkey KEY_F13` keeps meaning the dictate action (pre-map compat);
+    # `yap hotkey meeting F14` / `yap hotkey meeting none` is the general form.
+    if args[0] in HOTKEY_ACTIONS:
+        action, key_arg = args[0], args[1] if len(args) > 1 else None
+    else:
+        action, key_arg = "dictate", args[0]
+    if key_arg is None:
+        print(cfg["hotkeys"][action] or "(unbound)")
+        return 0
+    if key_arg.lower() in ("none", "null", "off"):
+        if action == "dictate":
+            print("yap: the dictate hotkey cannot be unbound", file=sys.stderr)
+            return 2
+        cfg["hotkeys"][action] = None
+        save_config(cfg)
+        print(f"yap: {action} hotkey unbound")
+        _hint_reload()
+        return 0
+    key = key_arg.upper()
     if not key.startswith("KEY_"):
         key = "KEY_" + key
     if not hasattr(ecodes, key):
@@ -852,9 +1102,14 @@ def cmd_hotkey(args: list[str]) -> int:
               "print(\"\\n\".join(n for n in dir(ecodes) if n.startswith(\"KEY_\")))'",
               file=sys.stderr)
         return 2
-    cfg["hotkey"] = key
+    for other in HOTKEY_ACTIONS:
+        if other != action and cfg["hotkeys"].get(other) == key:
+            print(f"yap: {key} is already bound to {other!r} — unbind it first",
+                  file=sys.stderr)
+            return 2
+    cfg["hotkeys"][action] = key
     save_config(cfg)
-    print(f"yap: hotkey = {key}")
+    print(f"yap: {action} hotkey = {key}")
     _hint_reload()
     return 0
 
@@ -913,6 +1168,52 @@ def cmd_meeting(args: list[str]) -> int:
     return 1
 
 
+def cmd_channel(args: list[str]) -> int:
+    cfg = load_config()
+    if not args:
+        print(cfg["update_channel"])
+        return 0
+    ch = args[0].lower()
+    if ch not in UPDATE_CHANNELS:
+        print(f"yap: unknown channel {ch!r} (use: {' | '.join(UPDATE_CHANNELS)})",
+              file=sys.stderr)
+        return 2
+    cfg["update_channel"] = ch
+    save_config(cfg)
+    print(f"yap: update channel = {ch} — see what it offers with `yap update --check`")
+    return 0
+
+
+def cmd_version(_args: list[str]) -> int:
+    print(f"yap {current_version()} · {load_config()['update_channel']}")
+    return 0
+
+
+def cmd_status(_args: list[str]) -> int:
+    st = read_status()
+    if st is None:
+        print("yap: no running daemon — start it with `systemctl --user start yap`",
+              file=sys.stderr)
+        return 1
+    channel = f" · {st['channel']}" if st.get("channel") else ""
+    print(f"daemon     pid {st['pid']} · {st.get('version', '?')}{channel}")
+    print(f"mic        {st.get('mic') or 'default'}")
+    hotkeys = st.get("hotkeys") or {}
+    print("hotkeys    " + "  ".join(
+        f"{a}={hotkeys.get(a) or '(unbound)'}" for a in HOTKEY_ACTIONS))
+    print(f"dictating  {'yes' if st.get('dictating') else 'no'}")
+    if st.get("meeting_active"):
+        print(f"meeting    recording for {_fmt_hms(time.time() - st['meeting_started_at'])}")
+        print(f"           txt: {st['txt_path']}")
+    else:
+        print("meeting    not recording")
+    upd = st.get("update")
+    if upd and upd.get("status") == "update_available":
+        print(f"update     {upd.get('version', '?')} available "
+              f"({upd.get('behind', '?')} behind) — run `yap update`")
+    return 0
+
+
 def cmd_help(_args: list[str]) -> int:
     print(
         "yap — push-to-talk dictation daemon\n"
@@ -921,7 +1222,13 @@ def cmd_help(_args: list[str]) -> int:
         "  yap                      run the daemon (use this under systemd)\n"
         "  yap devices              list input-capable audio devices\n"
         "  yap mic [SUBSTRING]      show or set microphone (empty = system default)\n"
-        "  yap hotkey [KEY_NAME]    show or set hotkey (e.g. KEY_RIGHTALT, KEY_F13)\n"
+        "  yap hotkey [ACTION] [KEY|none]   show/set per-action hotkeys\n"
+        "                           actions: dictate (hold), meeting (tap toggle)\n"
+        "                           `yap hotkey F13` sets dictate (shorthand)\n"
+        "  yap status               daemon/mic/hotkeys/dictating/meeting at a glance\n"
+        "  yap version              running version + update channel (bark/growl)\n"
+        "  yap update [--check]     update to the channel's release (--check: report only)\n"
+        "  yap channel [bark|growl] show or switch the update channel\n"
         "  yap meeting [toggle]     start/stop a meeting recording on the running daemon\n"
         "  yap meeting status       is a meeting recording? elapsed time + file paths\n"
         "  yap logs [journalctl-args]   follow the systemd user unit journal\n"
@@ -985,7 +1292,10 @@ def run_daemon(_args: list[str]) -> int:
     # running across SIGHUP reloads (it owns its InputStream on the device it
     # started with; only dictation state is rebuilt per reload cycle).
     meeting = MeetingRecorder(asr)
-    write_status(meeting)
+    STATUS["meeting"] = meeting
+    write_status()
+    threading.Thread(target=_startup_update_check,
+                     args=(cfg["update_channel"],), daemon=True).start()
 
     while not stop_event.is_set():
         cfg = load_config()
@@ -993,7 +1303,10 @@ def run_daemon(_args: list[str]) -> int:
         print(f"yap: mic [{mic_idx}] {mic_name} @ {mic_rate} Hz", flush=True)
         recorder = Recorder(mic_idx, mic_rate)
         cues = SoundCues(cfg)
-        hotkey_loop(cfg["hotkey"], recorder, asr, session,
+        STATUS["mic"], STATUS["hotkeys"] = mic_name, cfg["hotkeys"]
+        STATUS["channel"] = cfg["update_channel"]
+        write_status()
+        hotkey_loop(cfg["hotkeys"], recorder, asr, session,
                     float(cfg["silence_rms"]), cues, meeting, meeting_toggle,
                     stop_event, reload_event)
         if reload_event.is_set():
@@ -1013,6 +1326,11 @@ _COMMANDS = {
     "mic": cmd_mic,
     "hotkey": cmd_hotkey,
     "meeting": cmd_meeting,
+    "status": cmd_status,
+    "version": cmd_version,
+    "--version": cmd_version,
+    "update": cmd_update,
+    "channel": cmd_channel,
     "logs": cmd_logs,
     "restart": cmd_restart,
     "help": cmd_help,

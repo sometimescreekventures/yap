@@ -55,7 +55,7 @@ if [[ ! -f "${CONFIG_DIR}/config.json" ]]; then
     cat >"${CONFIG_DIR}/config.json" <<'JSON'
 {
   "microphone": null,
-  "hotkey": "KEY_RIGHTCTRL",
+  "hotkeys": {"dictate": "KEY_RIGHTCTRL", "meeting": null},
   "paste": "type",
   "model": "nvidia/parakeet-tdt-0.6b-v2",
   "device": "cpu"
@@ -95,8 +95,54 @@ Environment=PYTHONUNBUFFERED=1
 WantedBy=graphical-session.target
 EOF
 
+# 7b. Opt-in unattended-update timer. Written but NOT enabled: auto-updating a
+# keystroke-injecting daemon is a trust decision the user makes explicitly.
+cat >"${UNIT_DIR}/yap-update.service" <<EOF
+[Unit]
+Description=yap unattended update (applies the release channel if behind)
+
+[Service]
+Type=oneshot
+ExecStart=${VENV_DIR}/bin/python ${REPO_DIR}/yap.py update --auto
+Environment=PYTHONUNBUFFERED=1
+EOF
+cat >"${UNIT_DIR}/yap-update.timer" <<'EOF'
+[Unit]
+Description=daily yap update check
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target
+EOF
+
+# 7c. Tray unit. Runs on SYSTEM python (PyGObject lives there, not in the venv).
+cat >"${UNIT_DIR}/yap-tray.service" <<EOF
+[Unit]
+Description=yap tray icon
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 ${REPO_DIR}/yap_tray.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+if ! /usr/bin/python3 -c 'import gi; gi.require_version("AyatanaAppIndicator3", "0.1")' 2>/dev/null; then
+    warn "tray prerequisite missing; install with:"
+    warn "    sudo apt install gir1.2-ayatanaappindicator3-0.1"
+fi
+
 systemctl --user daemon-reload
 say "installed unit at ${UNIT_DIR}/yap.service (DISPLAY inherited from graphical-session.target)"
+say "unattended updates are OFF; opt in with:  systemctl --user enable --now yap-update.timer"
+say "tray icon: systemctl --user enable --now yap-tray"
 
 # 8. Summary.
 printf '\n'
