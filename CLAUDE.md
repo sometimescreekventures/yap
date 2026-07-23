@@ -25,6 +25,7 @@ All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `
 - `yap hotkey [ACTION] [KEY_NAME|none]` — per-action hotkeys (`dictate`, `meeting`). No args = show all. `yap hotkey KEY_F13` (no action) sets `dictate` for pre-map compatibility. Bare names like `F13` auto-prepend `KEY_`; collisions across actions are refused; `dictate` can't be unbound.
 - `yap meeting [toggle]` — start/stop a meeting recording on the running daemon (reads the status file, checks pid liveness, sends SIGUSR1, waits for the state flip to confirm and print paths).
 - `yap meeting status` — whether a meeting is recording; if so, elapsed `hh:mm:ss` + file paths. Clear one-line error (exit 1) when no daemon is running.
+- `yap status` — one-screen daemon overview from the status file: pid/version, mic, hotkey bindings, dictating flag, meeting state, pending update. Same no-daemon error/exit 1.
 - `yap logs [journalctl-args]` — `execvp`s into `journalctl --user -u yap`.
 - `yap restart` — `execvp`s into `systemctl --user restart yap`.
 - `yap help` — usage.
@@ -51,7 +52,7 @@ All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `
 
 Ported from blurt's `MeetingRecorder` (see `~/tools/blurt/docs/superpowers/specs/2026-06-04-meeting-recorder-design.md`). Long-form capture → chunked live transcript, toggled by **SIGUSR1** to the daemon — day-to-day via `yap meeting` / `yap meeting status`. Output pair `~/Documents/yap-meetings/YYYY-MM-DD-HH-MM-meeting.{wav,txt}`, `-2`/`-3` suffixes if the same minute repeats.
 
-- **Status file.** The daemon writes `$XDG_RUNTIME_DIR/yap/status.json` (fallback `/tmp/yap-$UID/status.json`): `{pid, meeting_active, meeting_started_at, wav_path, txt_path}`. Written at daemon start and on every meeting state change (atomic tmp+rename), removed on clean exit; the CLI treats a dead pid as no-daemon, so stale files are harmless. The runtime dir is created by the daemon — `install.sh` needs nothing.
+- **Status file.** The daemon writes `$XDG_RUNTIME_DIR/yap/status.json` (fallback `/tmp/yap-$UID/status.json`) — its one outward-facing contract, read by `yap status`, `yap meeting …`, and the tray: `{pid, version, mic, hotkeys, dictating, update, meeting_active, meeting_started_at, wav_path, txt_path}`. Written at daemon start, per reload cycle, on dictation press/release, and on every meeting state change (atomic tmp+rename); removed on clean exit; the CLI treats a dead pid as no-daemon, so stale files are harmless. Daemon-side state feeding it lives in the module-level `STATUS` dict; `version` is the highest `v*` tag at HEAD (else short SHA), process-cached in `current_version()`. The runtime dir is created by the daemon — `install.sh` needs nothing.
 
 - **Threading.** `sounddevice.InputStream` callback pushes blocks onto a `queue.Queue`; one worker thread drains it, streams int16 PCM to the WAV, and accumulates `MEETING_CHUNK_SEC` (30 s) chunks. Per chunk: `resample_to_16k` → `buffer_peak_rms` vs `silence_rms` (silent chunks skipped) → `asr.transcribe` → `cleanup()` → append `[hh:mm:ss] text` line (stamp = chunk start offset; silent chunks still advance the clock). `stop()` drains + transcribes the final partial chunk, writes a `— ended HH:MM, duration hh:mm:ss —` footer, and `xdg-open`s the transcript (fire-and-forget).
 - **Crash safety.** The WAV header is hand-written (44-byte PCM16 mono, `_wav_header()`), *not* the stdlib `wave` module: `wave` only fixes up length fields on `close()`, so a crash would leave a 0-length header. We re-patch the header at every chunk flush — `kill -9` mid-meeting loses at most ~30 s of header accounting and both the WAV and the partial transcript stay readable. The txt is opened in append mode per write.
@@ -83,8 +84,7 @@ Default is `KEY_RIGHTCTRL`: a single modifier-class key with no menu-activation 
 ## Known gaps (do not fix unprompted)
 
 - No single-instance lock yet; two daemons can fight over the mic.
-- No device `grab()` — the hotkey still passes through to the focused window, which matters for keys like `KEY_RIGHTALT` (AltGr). Pick a function key to avoid it for now.
-- CLI has no `yap status` — `systemctl --user status yap` handles that.
+- No device `grab()` — the hotkeys still pass through to the focused window, which matters for keys like `KEY_RIGHTALT` (AltGr). Pick function keys to avoid it for now.
 
 ## Dependencies
 
