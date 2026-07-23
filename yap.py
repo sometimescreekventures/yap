@@ -6,9 +6,9 @@ Hold the configured hotkey, speak, release. A Parakeet-TDT model transcribes
 on CUDA and the result is typed into the focused window via xdotool/ydotool.
 Designed to run alongside ~/tools/whisper/dictate.py on a different hotkey.
 
-Step-1 skeleton: config + evdev hotkey + sounddevice capture + Parakeet
-inference + synthetic typing. CLI subcommands, systemd, VAD, trailer scrub,
-and single-instance locking are intentionally deferred.
+Config + evdev hotkey + sounddevice capture + Parakeet inference + synthetic
+typing, with CLI subcommands, systemd integration, frame-RMS VAD, and
+transcript edge cleanup. Single-instance locking is intentionally deferred.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ except OSError:
     pass
 
 import json
+import re
 import selectors
 import shutil
 import signal
@@ -244,6 +245,32 @@ class ParakeetASR:
         return str(first).strip()
 
 
+# --- Transcript post-processing --------------------------------------------
+
+# Parakeet hallucinates short backchannels during silence and often appends
+# "Thank you." / "Thanks." (training-data artifact from narration corpora).
+# Ported from ~/tools/blurt/blurt.py. Edges only — mid-utterance content is
+# never touched.
+_BACKCHANNEL = r"(?:mm+-?h+m+|uh-?huh|ah-?ha|aha|uh|um|ah)"
+_TRAIL_THANKS = r"thank(?:s|\s+you)(?:\s+(?:very|so)\s+much)?(?:\s+for\s+(?:watching|listening))?"
+# \b anchors deviate from blurt: without them "um"/"ah" match word prefixes
+# ("umbrella" -> "brella", "ahead" -> "ead").
+_CLEAN_LEAD = re.compile(rf"^(?:\s*{_BACKCHANNEL}\b[\.,!?]?\s*)+", re.IGNORECASE)
+_CLEAN_TRAIL = re.compile(
+    rf"(?:\s*\b(?:{_BACKCHANNEL}|{_TRAIL_THANKS})\b[\.,!?]?\s*)+$",
+    re.IGNORECASE,
+)
+
+
+def cleanup(text: str) -> str:
+    if not text:
+        return ""
+    text = _CLEAN_LEAD.sub("", text)
+    text = _CLEAN_TRAIL.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
 # --- Hotkey loop (evdev) ---------------------------------------------------
 
 def _enumerate_keyboards() -> list[evdev.InputDevice]:
@@ -274,6 +301,14 @@ def _transcribe_and_paste(audio: np.ndarray, asr: ParakeetASR, session: str) -> 
     if not text:
         print(f"yap: [{infer_ms:.0f} ms / {dur_ms:.0f} ms audio] (no speech)")
         return
+    cleaned = cleanup(text)
+    if cleaned != text:
+        if not cleaned:
+            print(f"yap: [{infer_ms:.0f} ms / {dur_ms:.0f} ms audio] "
+                  f"dropped {text!r} (all hallucination)")
+            return
+        print(f"yap: cleaned {text!r} -> {cleaned!r}")
+        text = cleaned
     print(f"yap: [{infer_ms:.0f} ms / {dur_ms:.0f} ms audio] {text}")
     p0 = time.time()
     paste_text(session, text)
