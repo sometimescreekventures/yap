@@ -6,7 +6,7 @@ Guidance for Claude Code when working on this repo.
 
 Linux push-to-talk dictation daemon. Hold the configured hotkey, speak, release — Parakeet-TDT-0.6B-v2 transcribes and the result is typed into the focused window via `xdotool type` (X11) or `ydotool type` (Wayland). Coexists with `~/tools/whisper/dictate.py` (Super+Space, faster-whisper). Yap runs on a different hotkey; **do not modify anything under `~/tools/whisper/`**.
 
-Single-file implementation in `yap.py`. No tests, no CI. Steps 1–3 of the build order are done (skeleton + CLI + SIGHUP reload + installer + systemd unit). Hot-plug of keyboards is handled in-loop. Frame-RMS VAD landed 2026-05-14; transcript edge cleanup (hallucination scrub), continuation spacing, and the meeting recorder engine landed 2026-07-23. **Still deferred — do not implement unprompted**: single-instance lock, `grab()` to suppress hotkey passthrough.
+Single-file implementation in `yap.py`, plus pure-logic tests in `tests/` (no CI). Run them with `python3 -m pytest tests/` — anaconda's python has pytest, and `tests/conftest.py` stubs `sounddevice`/`evdev` in `sys.modules` before `import yap`, so no audio stack, hardware, or nemo import is touched (the suite runs in ~0.2 s; `pytest` is deliberately **not** in the yap venv). Steps 1–3 of the build order are done (skeleton + CLI + SIGHUP reload + installer + systemd unit). Hot-plug of keyboards is handled in-loop. Frame-RMS VAD landed 2026-05-14; transcript edge cleanup (hallucination scrub), continuation spacing, and the meeting recorder engine landed 2026-07-23. **Still deferred — do not implement unprompted**: single-instance lock, `grab()` to suppress hotkey passthrough.
 
 ## Running
 
