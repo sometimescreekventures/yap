@@ -49,6 +49,7 @@ from evdev import ecodes
 CONFIG_PATH = Path.home() / ".config" / "yap" / "config.json"
 TARGET_RATE = 16000  # Parakeet expects 16 kHz mono float32.
 MIN_UTTERANCE_SEC = 0.2  # Anything shorter than this is treated as a bounce.
+CONTINUATION_SEC = 15.0  # Back-to-back dictations within this window get a joining space.
 
 DEFAULTS: dict = {
     "microphone": None,                 # substring match against sd.query_devices; null = default.
@@ -289,7 +290,23 @@ def _enumerate_keyboards() -> list[evdev.InputDevice]:
     return keyboards
 
 
+# Monotonic time of the last successful paste. Module-level on purpose: it must
+# survive run_daemon()'s SIGHUP reload loop, and last-writer-wins across the
+# daemon transcription threads is acceptable for a 15 s heuristic.
+_last_paste_ts: float | None = None
+
+
+def needs_continuation_space(text: str, now: float, last_ts: float | None) -> bool:
+    """Joining space between back-to-back dictations, so two utterances into the
+    same field don't run together as 'Hello.How are you?'. Only when the new
+    transcript starts with a letter/digit — punctuation starts are deliberate."""
+    if last_ts is None or now - last_ts > CONTINUATION_SEC:
+        return False
+    return bool(text) and text[0].isalnum()
+
+
 def _transcribe_and_paste(audio: np.ndarray, asr: ParakeetASR, session: str) -> None:
+    global _last_paste_ts
     t0 = time.time()
     try:
         text = asr.transcribe(audio)
@@ -310,8 +327,11 @@ def _transcribe_and_paste(audio: np.ndarray, asr: ParakeetASR, session: str) -> 
         print(f"yap: cleaned {text!r} -> {cleaned!r}")
         text = cleaned
     print(f"yap: [{infer_ms:.0f} ms / {dur_ms:.0f} ms audio] {text}")
+    if needs_continuation_space(text, time.monotonic(), _last_paste_ts):
+        text = " " + text
     p0 = time.time()
     paste_text(session, text)
+    _last_paste_ts = time.monotonic()
     paste_ms = (time.time() - p0) * 1000
     print(f"yap: paste {paste_ms:.0f} ms")
 
