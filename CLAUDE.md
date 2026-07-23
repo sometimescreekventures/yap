@@ -6,7 +6,7 @@ Guidance for Claude Code when working on this repo.
 
 Linux push-to-talk dictation daemon. Hold the configured hotkey, speak, release — Parakeet-TDT-0.6B-v2 transcribes and the result is typed into the focused window via `xdotool type` (X11) or `ydotool type` (Wayland). Coexists with `~/tools/whisper/dictate.py` (Super+Space, faster-whisper). Yap runs on a different hotkey; **do not modify anything under `~/tools/whisper/`**.
 
-Single-file implementation in `yap.py`. No tests, no CI. Steps 1–3 of the build order are done (skeleton + CLI + SIGHUP reload + installer + systemd unit). Hot-plug of keyboards is handled in-loop. Frame-RMS VAD landed 2026-05-14; transcript edge cleanup (hallucination scrub) and continuation spacing landed 2026-07-23. **Still deferred — do not implement unprompted**: single-instance lock, `grab()` to suppress hotkey passthrough.
+Single-file implementation in `yap.py`. No tests, no CI. Steps 1–3 of the build order are done (skeleton + CLI + SIGHUP reload + installer + systemd unit). Hot-plug of keyboards is handled in-loop. Frame-RMS VAD landed 2026-05-14; transcript edge cleanup (hallucination scrub), continuation spacing, and the meeting recorder engine landed 2026-07-23. **Still deferred — do not implement unprompted**: single-instance lock, `grab()` to suppress hotkey passthrough.
 
 ## Running
 
@@ -44,6 +44,17 @@ All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `
 - **Continuation spacing.** `needs_continuation_space()` prepends a joining `" "` when the previous successful paste was < `CONTINUATION_SEC` (15 s, `time.monotonic()`) ago **and** the new transcript starts with a letter/digit — so back-to-back dictations into the same field don't run together as `"Hello.How are you?"`, while punctuation-leading transcripts (deliberate continuations like `". Anyway"`) are left alone. The timestamp is a module-level float (`_last_paste_ts`): module level so it survives the SIGHUP reload loop, and last-writer-wins across transcription threads is fine for a 15 s heuristic — no locking.
 - **SIGHUP reload model is preserved.** `run_daemon()` loads the model once, then runs `hotkey_loop()` inside a `while not stop_event` loop. SIGHUP sets `reload_event`, the hotkey loop returns, the outer loop re-reads `config.json`, re-opens the mic, re-enumerates keyboards, and re-enters. Changing `model` in config requires a full restart — noted intentionally; document this if it surprises a user.
 - **CLI bypass for hot paths.** `_COMMANDS` dispatch happens before `ParakeetASR` is touched. Keep it that way: no top-level `import nemo` anywhere, or `yap devices` starts taking 3 s.
+
+## Meeting recorder
+
+Ported from blurt's `MeetingRecorder` (see `~/tools/blurt/docs/superpowers/specs/2026-06-04-meeting-recorder-design.md`). Long-form capture → chunked live transcript, toggled by **SIGUSR1** to the daemon (CLI surface is a later story). Output pair `~/Documents/yap-meetings/YYYY-MM-DD-HH-MM-meeting.{wav,txt}`, `-2`/`-3` suffixes if the same minute repeats.
+
+- **Threading.** `sounddevice.InputStream` callback pushes blocks onto a `queue.Queue`; one worker thread drains it, streams int16 PCM to the WAV, and accumulates `MEETING_CHUNK_SEC` (30 s) chunks. Per chunk: `resample_to_16k` → `buffer_peak_rms` vs `silence_rms` (silent chunks skipped) → `asr.transcribe` → `cleanup()` → append `[hh:mm:ss] text` line (stamp = chunk start offset; silent chunks still advance the clock). `stop()` drains + transcribes the final partial chunk, writes a `— ended HH:MM, duration hh:mm:ss —` footer, and `xdg-open`s the transcript (fire-and-forget).
+- **Crash safety.** The WAV header is hand-written (44-byte PCM16 mono, `_wav_header()`), *not* the stdlib `wave` module: `wave` only fixes up length fields on `close()`, so a crash would leave a 0-length header. We re-patch the header at every chunk flush — `kill -9` mid-meeting loses at most ~30 s of header accounting and both the WAV and the partial transcript stay readable. The txt is opened in append mode per write.
+- **ASR serialization.** `ParakeetASR.transcribe()` takes a module-level `_asr_lock`, so dictation inference and meeting-chunk inference never run concurrently. The lock is per-call, not held across the meeting.
+- **Mutual exclusion on the mic.** While a meeting is active the dictation hotkey is a no-op (logs `dictation disabled during meeting`); starting a meeting while the hotkey is held is refused. One `InputStream` per device.
+- **SIGHUP.** The `MeetingRecorder` is created once per daemon lifetime, outside the reload loop: an active meeting **keeps running across SIGHUP** on the device it started with; only dictation state is rebuilt. SIGTERM mid-meeting finalizes the transcript before exit.
+- **Recording remote participants.** The recorder captures the configured mic. On PipeWire, selecting a monitor source via `yap mic` (e.g. a sink's `.monitor`) captures system audio — the Linux analog of blurt's BlackHole setup. Mic-source (room audio) works fine for calls played through speakers.
 
 ## Config
 
