@@ -60,6 +60,9 @@ DEFAULTS: dict = {
     "silence_rms": 0.01,                # Skip transcription if buffer RMS is below this (float32 in [-1, 1]).
                                         # Yeti X silence ≈ 0.002, quiet speech ≈ 0.02+. Prevents Parakeet
                                         # from hallucinating words on accidental hotkey taps.
+    "sound_start": "/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga",  # null = no start cue.
+    "sound_stop": "/usr/share/sounds/freedesktop/stereo/message.oga",               # null = no stop cue.
+    "sound_volume": 0.3,                # 0.0–1.0. Applied via paplay --volume; canberra has no volume flag.
 }
 
 
@@ -104,6 +107,61 @@ def paste_text(session: str, text: str) -> None:
             ["xdotool", "type", "--delay", "8", "--clearmodifiers", "--", text],
             check=False,
         )
+
+
+# --- Sound cues ------------------------------------------------------------
+
+def _resolve_sound_player() -> list[str] | None:
+    """Prefer paplay (PipeWire/Pulse); fall back to canberra-gtk-play."""
+    if shutil.which("paplay"):
+        return ["paplay"]
+    if shutil.which("canberra-gtk-play"):
+        return ["canberra-gtk-play", "-f"]
+    return None
+
+
+class SoundCues:
+    """Fire-and-forget start/stop chirps so mic state is audible.
+
+    A missing player or sound file must never break dictation: both degrade to
+    no-ops with a single warning at construction. Playback is Popen-and-forget —
+    nothing here may block the hotkey loop or delay recorder.start()."""
+
+    def __init__(self, cfg: dict):
+        self._player = _resolve_sound_player()
+        self._volume = min(1.0, max(0.0, float(cfg["sound_volume"])))
+        self._start = self._check_file(cfg["sound_start"])
+        self._stop = self._check_file(cfg["sound_stop"])
+        if self._player is None and (self._start or self._stop):
+            print("yap: neither paplay nor canberra-gtk-play found; sound cues disabled",
+                  file=sys.stderr)
+
+    def _check_file(self, path: str | None) -> Path | None:
+        if not path:
+            return None
+        p = Path(path)
+        if not p.exists():
+            print(f"yap: sound file not found: {p}; cue disabled", file=sys.stderr)
+            return None
+        return p
+
+    def _play(self, path: Path | None) -> None:
+        if self._player is None or path is None:
+            return
+        if self._player[0] == "paplay":
+            cmd = ["paplay", f"--volume={int(self._volume * 65536)}", str(path)]
+        else:
+            cmd = [*self._player, str(path)]
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    def play_start(self) -> None:
+        self._play(self._start)
+
+    def play_stop(self) -> None:
+        self._play(self._stop)
 
 
 # --- Audio capture ---------------------------------------------------------
@@ -337,7 +395,8 @@ def _transcribe_and_paste(audio: np.ndarray, asr: ParakeetASR, session: str) -> 
 
 
 def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
-                session: str, silence_rms: float, stop_event: threading.Event,
+                session: str, silence_rms: float, cues: SoundCues,
+                stop_event: threading.Event,
                 reload_event: threading.Event) -> None:
     hotkey_code = getattr(ecodes, hotkey_name, None)
     if hotkey_code is None:
@@ -423,9 +482,11 @@ def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
                     if ev.value == 1 and not pressed:
                         pressed = True
                         recorder.start()
+                        cues.play_start()
                     elif ev.value == 0 and pressed:
                         pressed = False
                         audio = recorder.stop()
+                        cues.play_stop()
                         if audio is None or len(audio) < int(MIN_UTTERANCE_SEC * TARGET_RATE):
                             print("yap: (too short)")
                             continue
@@ -584,8 +645,9 @@ def run_daemon(_args: list[str]) -> int:
         mic_idx, mic_rate, mic_name = find_mic(cfg["microphone"])
         print(f"yap: mic [{mic_idx}] {mic_name} @ {mic_rate} Hz", flush=True)
         recorder = Recorder(mic_idx, mic_rate)
+        cues = SoundCues(cfg)
         hotkey_loop(cfg["hotkey"], recorder, asr, session,
-                    float(cfg["silence_rms"]), stop_event, reload_event)
+                    float(cfg["silence_rms"]), cues, stop_event, reload_event)
         if reload_event.is_set():
             reload_event.clear()
             print("yap: SIGHUP — reloading config", flush=True)
