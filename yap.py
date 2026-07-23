@@ -56,9 +56,14 @@ CONTINUATION_SEC = 15.0  # Back-to-back dictations within this window get a join
 MEETING_DIR = Path.home() / "Documents" / "yap-meetings"
 MEETING_CHUNK_SEC = 30.0  # Transcribe the meeting in fixed windows of this length.
 
+HOTKEY_ACTIONS = ("dictate", "meeting")  # dictate = press-and-hold; meeting = tap to toggle.
+
 DEFAULTS: dict = {
     "microphone": None,                 # substring match against sd.query_devices; null = default.
-    "hotkey": "KEY_RIGHTCTRL",          # evdev KEY_* name. Single key, press-and-hold.
+    "hotkeys": {                        # evdev KEY_* name per action; null = unbound.
+        "dictate": "KEY_RIGHTCTRL",     #   hold to talk (the classic yap behavior).
+        "meeting": None,                #   tap to start/stop a meeting recording.
+    },
     "paste": "type",                    # "type" only in v1 (xdotool/ydotool type).
     "model": "nvidia/parakeet-tdt-0.6b-v2",
     "device": "cpu",                    # "cpu" or "cuda". CPU ≈ 130 ms / 3 s on 14900KF; frees VRAM.
@@ -71,14 +76,48 @@ DEFAULTS: dict = {
 }
 
 
+def merge_hotkeys(user_hotkeys, legacy_hotkey) -> tuple[dict, list[str]]:
+    """Defaults ← user's per-action map ← legacy flat "hotkey" (as dictate).
+
+    Unknown actions are dropped; two actions bound to the same key is a
+    collision — dictate wins, the other action is unbound. Returns
+    (hotkeys, warnings)."""
+    hotkeys = dict(DEFAULTS["hotkeys"])
+    warnings: list[str] = []
+    if isinstance(user_hotkeys, dict):
+        for action, key in user_hotkeys.items():
+            if action in HOTKEY_ACTIONS:
+                hotkeys[action] = key
+            else:
+                warnings.append(f"unknown hotkey action {action!r} ignored")
+    if legacy_hotkey is not None:
+        # Pre-hotkeys-map configs; the explicit map wins if both are present.
+        if not (isinstance(user_hotkeys, dict) and "dictate" in user_hotkeys):
+            hotkeys["dictate"] = legacy_hotkey
+    for action in HOTKEY_ACTIONS:
+        if action == "dictate" or hotkeys[action] is None:
+            continue
+        if hotkeys[action] == hotkeys["dictate"]:
+            warnings.append(
+                f"hotkey collision: {action!r} and 'dictate' both bound to "
+                f"{hotkeys[action]}; unbinding {action!r}")
+            hotkeys[action] = None
+    return hotkeys, warnings
+
+
 def load_config() -> dict:
     cfg = DEFAULTS.copy()
+    user: dict = {}
     if CONFIG_PATH.exists():
         try:
             user = json.loads(CONFIG_PATH.read_text())
-            cfg.update({k: v for k, v in user.items() if k in DEFAULTS})
+            cfg.update({k: v for k, v in user.items() if k in DEFAULTS and k != "hotkeys"})
         except json.JSONDecodeError as e:
             print(f"yap: config parse error ({e}); using defaults", file=sys.stderr)
+            user = {}
+    cfg["hotkeys"], warnings = merge_hotkeys(user.get("hotkeys"), user.get("hotkey"))
+    for w in warnings:
+        print(f"yap: {w}", file=sys.stderr)
     return cfg
 
 
@@ -672,15 +711,31 @@ def _transcribe_and_paste(audio: np.ndarray, asr: ParakeetASR, session: str) -> 
     print(f"yap: paste {paste_ms:.0f} ms")
 
 
-def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
+def hotkey_code_map(hotkeys: dict) -> dict[int, str]:
+    """evdev keycode → action name. Unknown dictate key is fatal (the daemon
+    is useless without it); unknown keys on other actions warn and unbind."""
+    code_map: dict[int, str] = {}
+    for action in HOTKEY_ACTIONS:
+        name = hotkeys.get(action)
+        if name is None:
+            continue
+        code = getattr(ecodes, name, None)
+        if code is None:
+            if action == "dictate":
+                print(f"yap: unknown hotkey {name!r}", file=sys.stderr)
+                sys.exit(2)
+            print(f"yap: unknown {action} hotkey {name!r}; unbound", file=sys.stderr)
+            continue
+        code_map[code] = action
+    return code_map
+
+
+def hotkey_loop(hotkeys: dict, recorder: Recorder, asr: ParakeetASR,
                 session: str, silence_rms: float, cues: SoundCues,
                 meeting: MeetingRecorder, meeting_toggle: threading.Event,
                 stop_event: threading.Event,
                 reload_event: threading.Event) -> None:
-    hotkey_code = getattr(ecodes, hotkey_name, None)
-    if hotkey_code is None:
-        print(f"yap: unknown hotkey {hotkey_name!r}", file=sys.stderr)
-        sys.exit(2)
+    code_map = hotkey_code_map(hotkeys)
 
     # Tracked by path so we can cheaply diff against a fresh enumeration.
     watched: dict[str, evdev.InputDevice] = {}
@@ -711,9 +766,10 @@ def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
         )
         sys.exit(2)
 
+    bindings = ", ".join(f"{hotkeys[a]}={a}" for a in HOTKEY_ACTIONS if hotkeys.get(a))
     print(
-        f"yap: watching {len(watched)} keyboard device(s) for {hotkey_name}. "
-        f"Hold to dictate. SIGHUP to reload, Ctrl+C to quit.",
+        f"yap: watching {len(watched)} keyboard device(s); {bindings}. "
+        f"SIGHUP to reload, Ctrl+C to quit.",
         flush=True,
     )
 
@@ -766,8 +822,19 @@ def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
                     _drop(dev, str(e))
                     continue
                 for ev in events:
-                    if ev.type != ecodes.EV_KEY or ev.code != hotkey_code:
+                    if ev.type != ecodes.EV_KEY:
                         continue
+                    action = code_map.get(ev.code)
+                    if action is None:
+                        continue
+                    if action == "meeting":
+                        # Tap action: fire on key-up so a hold can't retrigger
+                        # via autorepeat. Reuses the SIGUSR1 toggle path (cues,
+                        # status file, mutual exclusion all live there).
+                        if ev.value == 0:
+                            meeting_toggle.set()
+                        continue
+                    # action == "dictate": press-and-hold.
                     if ev.value == 1 and not pressed:
                         if meeting.is_active():
                             # Shared mic: one InputStream per device.
@@ -840,9 +907,28 @@ def cmd_mic(args: list[str]) -> int:
 def cmd_hotkey(args: list[str]) -> int:
     cfg = load_config()
     if not args:
-        print(cfg["hotkey"])
+        for action in HOTKEY_ACTIONS:
+            print(f"{action:<8} {cfg['hotkeys'][action] or '(unbound)'}")
         return 0
-    key = args[0].upper()
+    # `yap hotkey KEY_F13` keeps meaning the dictate action (pre-map compat);
+    # `yap hotkey meeting F14` / `yap hotkey meeting none` is the general form.
+    if args[0] in HOTKEY_ACTIONS:
+        action, key_arg = args[0], args[1] if len(args) > 1 else None
+    else:
+        action, key_arg = "dictate", args[0]
+    if key_arg is None:
+        print(cfg["hotkeys"][action] or "(unbound)")
+        return 0
+    if key_arg.lower() in ("none", "null", "off"):
+        if action == "dictate":
+            print("yap: the dictate hotkey cannot be unbound", file=sys.stderr)
+            return 2
+        cfg["hotkeys"][action] = None
+        save_config(cfg)
+        print(f"yap: {action} hotkey unbound")
+        _hint_reload()
+        return 0
+    key = key_arg.upper()
     if not key.startswith("KEY_"):
         key = "KEY_" + key
     if not hasattr(ecodes, key):
@@ -852,9 +938,14 @@ def cmd_hotkey(args: list[str]) -> int:
               "print(\"\\n\".join(n for n in dir(ecodes) if n.startswith(\"KEY_\")))'",
               file=sys.stderr)
         return 2
-    cfg["hotkey"] = key
+    for other in HOTKEY_ACTIONS:
+        if other != action and cfg["hotkeys"].get(other) == key:
+            print(f"yap: {key} is already bound to {other!r} — unbind it first",
+                  file=sys.stderr)
+            return 2
+    cfg["hotkeys"][action] = key
     save_config(cfg)
-    print(f"yap: hotkey = {key}")
+    print(f"yap: {action} hotkey = {key}")
     _hint_reload()
     return 0
 
@@ -921,7 +1012,9 @@ def cmd_help(_args: list[str]) -> int:
         "  yap                      run the daemon (use this under systemd)\n"
         "  yap devices              list input-capable audio devices\n"
         "  yap mic [SUBSTRING]      show or set microphone (empty = system default)\n"
-        "  yap hotkey [KEY_NAME]    show or set hotkey (e.g. KEY_RIGHTALT, KEY_F13)\n"
+        "  yap hotkey [ACTION] [KEY|none]   show/set per-action hotkeys\n"
+        "                           actions: dictate (hold), meeting (tap toggle)\n"
+        "                           `yap hotkey F13` sets dictate (shorthand)\n"
         "  yap meeting [toggle]     start/stop a meeting recording on the running daemon\n"
         "  yap meeting status       is a meeting recording? elapsed time + file paths\n"
         "  yap logs [journalctl-args]   follow the systemd user unit journal\n"
@@ -993,7 +1086,7 @@ def run_daemon(_args: list[str]) -> int:
         print(f"yap: mic [{mic_idx}] {mic_name} @ {mic_rate} Hz", flush=True)
         recorder = Recorder(mic_idx, mic_rate)
         cues = SoundCues(cfg)
-        hotkey_loop(cfg["hotkey"], recorder, asr, session,
+        hotkey_loop(cfg["hotkeys"], recorder, asr, session,
                     float(cfg["silence_rms"]), cues, meeting, meeting_toggle,
                     stop_event, reload_event)
         if reload_event.is_set():

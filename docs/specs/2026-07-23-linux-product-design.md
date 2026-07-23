@@ -1,7 +1,9 @@
 # yap as a product: channels, auto-update, tray icon, multi-action hotkeys — Design exploration
 
 **Date:** 2026-07-23
-**Status:** Exploration — decision points open, see end
+**Status:** Approved 2026-07-23 — decisions: channels `bark`/`growl`; auto-update =
+startup check + tray notify with opt-in unattended timer; tray via AppIndicator
+(one apt package); `dictate_lock` deferred from v1
 **Porting source:** blurt's release-channels, self-update, and type-mode-hotkey specs
 (`~/tools/blurt/docs/superpowers/specs/`), adapted to Linux/systemd/evdev.
 

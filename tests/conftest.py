@@ -31,6 +31,8 @@ ecodes.EV_KEY = 1
 ecodes.KEY_A = 30
 ecodes.KEY_ENTER = 28
 ecodes.KEY_RIGHTCTRL = 97
+ecodes.KEY_F13 = 183
+ecodes.KEY_F14 = 184
 
 evdev = types.ModuleType("evdev")
 evdev.ecodes = ecodes

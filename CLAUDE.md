@@ -22,7 +22,7 @@ All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `
 - `yap` — run the daemon (what systemd invokes).
 - `yap devices` — list input-capable audio devices with the system default flagged.
 - `yap mic [SUBSTRING]` — show current, or set and verify the substring matches a device.
-- `yap hotkey [KEY_NAME]` — show current, or validate + set. Bare names like `F13` auto-prepend `KEY_`.
+- `yap hotkey [ACTION] [KEY_NAME|none]` — per-action hotkeys (`dictate`, `meeting`). No args = show all. `yap hotkey KEY_F13` (no action) sets `dictate` for pre-map compatibility. Bare names like `F13` auto-prepend `KEY_`; collisions across actions are refused; `dictate` can't be unbound.
 - `yap meeting [toggle]` — start/stop a meeting recording on the running daemon (reads the status file, checks pid liveness, sends SIGUSR1, waits for the state flip to confirm and print paths).
 - `yap meeting status` — whether a meeting is recording; if so, elapsed `hh:mm:ss` + file paths. Clear one-line error (exit 1) when no daemon is running.
 - `yap logs [journalctl-args]` — `execvp`s into `journalctl --user -u yap`.
@@ -33,7 +33,7 @@ All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `
 
 - **evdev, not pynput.** Chosen for X11 + Wayland parity with no DE coupling. Tradeoff: requires `input` group membership, and evdev has no built-in hot-plug (unlike XInput). `_enumerate_keyboards()` filters to devices whose `EV_KEY` capabilities include both `KEY_A` and `KEY_ENTER`, which skips mice / gamepads. The `selectors` loop watches all of them because laptops + external keyboards each present their own event device.
 - **Hot-plug handling.** The hotkey loop does a `readdir` of `/dev/input` every 2 s and compares paths against the currently-watched set. New paths get the full capability check (~1 ms of ioctls per device) and are registered. Devices that vanish mid-read raise `OSError: ENODEV`, which is caught and the device is dropped from the selector cleanly. Steady-state cost of the scan when nothing changes is ~66 μs (a readdir + a set diff — no ioctls). A tri-mode Bluetooth keyboard switching between machines triggers drop/pickup with ≤2 s latency and no manual reload.
-- **Single key, press-and-hold.** `ev.value == 1` is key-down, `0` is key-up, `2` is autorepeat (ignored). No combos in v1.
+- **Single keys, per-action dispatch.** `ev.value == 1` is key-down, `0` is key-up, `2` is autorepeat (ignored). No combos. The hotkey loop looks events up in a keycode→action map: `dictate` is press-and-hold; `meeting` is a tap action firing on key-up (so holds can't autorepeat-toggle) that reuses the SIGUSR1 toggle path. `dictate_lock` (tap-to-start/tap-to-stop hands-free dictation) is designed in `docs/specs/2026-07-23-linux-product-design.md` but **deferred — do not implement unprompted**.
 - **Audio sample rate.** `find_mic()` opens the stream at the mic's *native* sample rate, not 16 kHz. The Yeti X rejects forced 16 kHz and crashes the stream. Resampling to 16 kHz happens in `resample_to_16k()` via `np.interp` after the stream closes. Cheap enough (~1 ms for a 3 s clip) that torch-resample isn't worth the dep.
 - **Model API.** `nemo_asr.ASRModel.transcribe([ndarray], batch_size=1, verbose=False)` is used in NeMo ≥1.18. In some versions it returns `(hyps, all_hyp)`; the wrapper normalises that. Each hypothesis has `.text`; older versions returned plain strings — both are handled.
 - **Warmup.** 0.5 s of silence is transcribed at startup so the CUDA kernels are JIT'd before the first real utterance. This is ~the single biggest latency win vs. cold inference on Parakeet-TDT. Don't remove it.
@@ -65,7 +65,7 @@ Ported from blurt's `MeetingRecorder` (see `~/tools/blurt/docs/superpowers/specs
 `~/.config/yap/config.json`, merged over `DEFAULTS` at startup. Recognised keys:
 
 - `microphone`: substring match against `sd.query_devices` names. `null` = system default.
-- `hotkey`: evdev `KEY_*` name (e.g. `KEY_RIGHTCTRL`, `KEY_F13`). Single key, no combos. Default is `KEY_RIGHTCTRL`.
+- `hotkeys`: per-action map of evdev `KEY_*` names (single keys, no combos), all SIGHUP-reloadable. Actions: `dictate` (press-and-hold, default `KEY_RIGHTCTRL`, cannot be null) and `meeting` (tap on key-up toggles the meeting recorder, default `null` = unbound). Unknown actions are dropped with a warning; a key bound to two actions is a collision — dictate wins, the other is unbound. Legacy flat `hotkey` is still read as `hotkeys.dictate` (explicit map wins); it migrates out of the file on the next `yap hotkey` save. `merge_hotkeys()` / `hotkey_code_map()` are the pure, tested pieces.
 - `paste`: `"type"` (only supported value in v1).
 - `model`: HF model id; defaults to `nvidia/parakeet-tdt-0.6b-v2`.
 - `device`: `"cpu"` (default — ~130 ms on a 3 s clip on 14900KF, leaves VRAM free for ComfyUI/Flux) or `"cuda"` (~32 ms but ~5 GB VRAM including activations). Changing requires daemon restart, not SIGHUP reload.
