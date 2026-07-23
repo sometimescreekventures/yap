@@ -55,7 +55,7 @@ if [[ ! -f "${CONFIG_DIR}/config.json" ]]; then
     cat >"${CONFIG_DIR}/config.json" <<'JSON'
 {
   "microphone": null,
-  "hotkey": "KEY_RIGHTCTRL",
+  "hotkeys": {"dictate": "KEY_RIGHTCTRL", "meeting": null},
   "paste": "type",
   "model": "nvidia/parakeet-tdt-0.6b-v2",
   "device": "cpu"
@@ -95,8 +95,33 @@ Environment=PYTHONUNBUFFERED=1
 WantedBy=graphical-session.target
 EOF
 
+# 7b. Opt-in unattended-update timer. Written but NOT enabled: auto-updating a
+# keystroke-injecting daemon is a trust decision the user makes explicitly.
+cat >"${UNIT_DIR}/yap-update.service" <<EOF
+[Unit]
+Description=yap unattended update (applies the release channel if behind)
+
+[Service]
+Type=oneshot
+ExecStart=${VENV_DIR}/bin/python ${REPO_DIR}/yap.py update --auto
+Environment=PYTHONUNBUFFERED=1
+EOF
+cat >"${UNIT_DIR}/yap-update.timer" <<'EOF'
+[Unit]
+Description=daily yap update check
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target
+EOF
+
 systemctl --user daemon-reload
 say "installed unit at ${UNIT_DIR}/yap.service (DISPLAY inherited from graphical-session.target)"
+say "unattended updates are OFF; opt in with:  systemctl --user enable --now yap-update.timer"
 
 # 8. Summary.
 printf '\n'

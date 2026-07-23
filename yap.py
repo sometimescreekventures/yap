@@ -261,6 +261,109 @@ def read_status() -> dict | None:
     return st
 
 
+# --- Self-update -----------------------------------------------------------
+# Ported from blurt: releases are channel tags (bark/growl); updating is
+# fetch tags -> resolve the channel tag to a SHA once -> reset --hard -> re-run
+# install.sh (idempotent, our dep-sync step) -> restart under systemd.
+
+def _git(args: list[str], timeout: float = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], capture_output=True, text=True,
+                          cwd=REPO_ROOT, timeout=timeout)
+
+
+def check_for_updates(channel: str) -> dict:
+    """Statuses: up_to_date | update_available | dirty | not_on_main | check_failed.
+    update_available carries target (SHA), version, behind."""
+    try:
+        if _git(["status", "--porcelain"]).stdout.strip():
+            return {"status": "dirty", "error": "local changes present"}
+        branch = _git(["symbolic-ref", "--short", "HEAD"]).stdout.strip()
+        if branch != "main":
+            return {"status": "not_on_main", "error": f"on branch {branch!r}, not main"}
+        fetch = _git(["fetch", "origin", "--tags", "--force"], timeout=60)
+        if fetch.returncode != 0:
+            return {"status": "check_failed", "error": fetch.stderr.strip() or "git fetch failed"}
+        r = _git(["rev-parse", "--verify", "--quiet", f"refs/tags/{channel}^{{commit}}"])
+        target = r.stdout.strip()
+        if r.returncode != 0 or not target:
+            return {"status": "check_failed",
+                    "error": f"channel tag {channel!r} not found — cut a release first"}
+        version_r = _git(["tag", "--points-at", target, "--sort=-v:refname", "--list", "v*"])
+        version = (version_r.stdout.split() or [target[:7]])[0]
+        if _git(["rev-parse", "HEAD"]).stdout.strip() == target:
+            return {"status": "up_to_date", "version": version, "behind": 0}
+        behind_r = _git(["rev-list", "--count", f"HEAD..{target}"])
+        behind = int(behind_r.stdout.strip() or 0) if behind_r.returncode == 0 else 0
+        return {"status": "update_available", "version": version,
+                "behind": behind, "target": target}
+    except Exception as e:
+        return {"status": "check_failed", "error": str(e)}
+
+
+def apply_update(check: dict) -> dict:
+    """Reset to the already-resolved SHA (immune to the tag moving mid-update),
+    then re-run install.sh as the dependency sync. Statuses: applied | sync_failed
+    | apply_failed."""
+    reset = _git(["reset", "--hard", check["target"]], timeout=60)
+    if reset.returncode != 0:
+        return {"status": "apply_failed", "error": reset.stderr.strip()}
+    global _version_cache
+    _version_cache = None  # HEAD moved
+    sync = subprocess.run(["bash", str(REPO_ROOT / "install.sh")],
+                          capture_output=True, text=True, cwd=REPO_ROOT, timeout=1800)
+    if sync.returncode != 0:
+        tail = "\n".join((sync.stderr or sync.stdout).splitlines()[-5:])
+        return {"status": "sync_failed",
+                "error": f"install.sh failed (tree is on {check['version']}):\n{tail}"}
+    return {"status": "applied", "version": check["version"]}
+
+
+def cmd_update(args: list[str]) -> int:
+    check_only = "--check" in args
+    auto = "--auto" in args
+    channel = load_config()["update_channel"]
+    chk = check_for_updates(channel)
+    if chk["status"] == "up_to_date":
+        print(f"yap: up to date ({chk['version']} · {channel})")
+        return 0
+    if chk["status"] != "update_available":
+        print(f"yap: update check: {chk['status']} — {chk.get('error', '')}", file=sys.stderr)
+        return 0 if auto else 1
+    print(f"yap: {chk['version']} available on {channel} ({chk['behind']} behind)"
+          if chk["behind"] else
+          f"yap: switch to {chk['version']} available on {channel}")
+    if check_only:
+        return 0
+    st = read_status()
+    if st is not None and st.get("meeting_active"):
+        print("yap: meeting recording in progress — not updating; try again after it stops",
+              file=sys.stderr)
+        return 0 if auto else 1
+    print(f"yap: updating to {chk['version']}…")
+    res = apply_update(chk)
+    if res["status"] != "applied":
+        print(f"yap: {res['status']}: {res['error']}", file=sys.stderr)
+        return 1
+    print(f"yap: now on {res['version']}")
+    if _systemd_unit_active():
+        print("yap: restarting daemon…")
+        subprocess.run(["systemctl", "--user", "restart", "yap"], check=False)
+    else:
+        print("yap: daemon not under systemd — restart it manually to load the new code")
+    return 0
+
+
+def _startup_update_check(channel: str) -> None:
+    """Background thread at daemon start: populate the status file's update
+    slot so `yap status` and the tray can show 'update available'."""
+    chk = check_for_updates(channel)
+    STATUS["update"] = {k: chk.get(k) for k in ("status", "version", "behind")}
+    write_status()
+    if chk["status"] == "update_available":
+        print(f"yap: update available: {chk['version']} on {channel} "
+              f"({chk['behind']} behind) — run `yap update`", flush=True)
+
+
 # --- Sound cues ------------------------------------------------------------
 
 def _resolve_sound_player() -> list[str] | None:
@@ -1108,6 +1211,7 @@ def cmd_help(_args: list[str]) -> int:
         "                           `yap hotkey F13` sets dictate (shorthand)\n"
         "  yap status               daemon/mic/hotkeys/dictating/meeting at a glance\n"
         "  yap version              running version + update channel (bark/growl)\n"
+        "  yap update [--check]     update to the channel's release (--check: report only)\n"
         "  yap meeting [toggle]     start/stop a meeting recording on the running daemon\n"
         "  yap meeting status       is a meeting recording? elapsed time + file paths\n"
         "  yap logs [journalctl-args]   follow the systemd user unit journal\n"
@@ -1173,6 +1277,8 @@ def run_daemon(_args: list[str]) -> int:
     meeting = MeetingRecorder(asr)
     STATUS["meeting"] = meeting
     write_status()
+    threading.Thread(target=_startup_update_check,
+                     args=(cfg["update_channel"],), daemon=True).start()
 
     while not stop_event.is_set():
         cfg = load_config()
@@ -1206,6 +1312,7 @@ _COMMANDS = {
     "status": cmd_status,
     "version": cmd_version,
     "--version": cmd_version,
+    "update": cmd_update,
     "logs": cmd_logs,
     "restart": cmd_restart,
     "help": cmd_help,
