@@ -55,6 +55,9 @@ DEFAULTS: dict = {
     "paste": "type",                    # "type" only in v1 (xdotool/ydotool type).
     "model": "nvidia/parakeet-tdt-0.6b-v2",
     "device": "cpu",                    # "cpu" or "cuda". CPU ≈ 130 ms / 3 s on 14900KF; frees VRAM.
+    "silence_rms": 0.01,                # Skip transcription if buffer RMS is below this (float32 in [-1, 1]).
+                                        # Yeti X silence ≈ 0.002, quiet speech ≈ 0.02+. Prevents Parakeet
+                                        # from hallucinating words on accidental hotkey taps.
 }
 
 
@@ -132,6 +135,22 @@ def resample_to_16k(audio_f32: np.ndarray, src_rate: int) -> np.ndarray:
         return np.zeros(0, dtype=np.float32)
     idx = np.linspace(0, len(audio_f32) - 1, n_out, dtype=np.float64)
     return np.interp(idx, np.arange(len(audio_f32), dtype=np.float64), audio_f32).astype(np.float32)
+
+
+def buffer_peak_rms(audio: np.ndarray, sample_rate: int, window_ms: int = 100) -> float:
+    """Loudest 100 ms window's RMS. Used for VAD instead of whole-buffer mean RMS
+    so that a short utterance after a thinking pause isn't averaged into silence:
+    pure ambient stays ~0.002 across every window, but one word in 3 s of dead air
+    hits 0.05+ in the window containing it. Much wider silence/speech gap."""
+    if len(audio) == 0:
+        return 0.0
+    w = max(1, int(sample_rate * window_ms / 1000))
+    n = (len(audio) // w) * w
+    if n == 0:
+        # Buffer shorter than one window — fall back to whole-buffer RMS.
+        return float(np.sqrt(np.mean(audio.astype(np.float64, copy=False) ** 2)))
+    frames = audio[:n].astype(np.float64, copy=False).reshape(-1, w)
+    return float(np.sqrt((frames * frames).mean(axis=1)).max())
 
 
 class Recorder:
@@ -263,7 +282,7 @@ def _transcribe_and_paste(audio: np.ndarray, asr: ParakeetASR, session: str) -> 
 
 
 def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
-                session: str, stop_event: threading.Event,
+                session: str, silence_rms: float, stop_event: threading.Event,
                 reload_event: threading.Event) -> None:
     hotkey_code = getattr(ecodes, hotkey_name, None)
     if hotkey_code is None:
@@ -354,6 +373,14 @@ def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
                         audio = recorder.stop()
                         if audio is None or len(audio) < int(MIN_UTTERANCE_SEC * TARGET_RATE):
                             print("yap: (too short)")
+                            continue
+                        # Peak-windowed RMS VAD: skip silent buffers entirely so Parakeet
+                        # doesn't hallucinate filler tokens ("Uh", "Thanks", etc.). Uses the
+                        # loudest 100 ms window rather than mean-over-buffer so a short word
+                        # after a thinking pause isn't averaged into silence.
+                        rms = buffer_peak_rms(audio, TARGET_RATE)
+                        if rms < silence_rms:
+                            print(f"yap: (silence peak-rms={rms:.4f} < {silence_rms:.4f})")
                             continue
                         threading.Thread(
                             target=_transcribe_and_paste,
@@ -502,7 +529,8 @@ def run_daemon(_args: list[str]) -> int:
         mic_idx, mic_rate, mic_name = find_mic(cfg["microphone"])
         print(f"yap: mic [{mic_idx}] {mic_name} @ {mic_rate} Hz", flush=True)
         recorder = Recorder(mic_idx, mic_rate)
-        hotkey_loop(cfg["hotkey"], recorder, asr, session, stop_event, reload_event)
+        hotkey_loop(cfg["hotkey"], recorder, asr, session,
+                    float(cfg["silence_rms"]), stop_event, reload_event)
         if reload_event.is_set():
             reload_event.clear()
             print("yap: SIGHUP — reloading config", flush=True)
