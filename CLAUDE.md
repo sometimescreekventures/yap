@@ -6,7 +6,7 @@ Guidance for Claude Code when working on this repo.
 
 Linux push-to-talk dictation daemon. Hold the configured hotkey, speak, release — Parakeet-TDT-0.6B-v2 transcribes and the result is typed into the focused window via `xdotool type` (X11) or `ydotool type` (Wayland). Coexists with `~/tools/whisper/dictate.py` (Super+Space, faster-whisper). Yap runs on a different hotkey; **do not modify anything under `~/tools/whisper/`**.
 
-Single-file implementation in `yap.py`. No tests, no CI. Steps 1–3 of the build order are done (skeleton + CLI + SIGHUP reload + installer + systemd unit). Hot-plug of keyboards is handled in-loop. Frame-RMS VAD landed 2026-05-14; transcript edge cleanup (hallucination scrub) landed 2026-07-23. **Still deferred — do not implement unprompted**: continuation-space heuristic, single-instance lock, `grab()` to suppress hotkey passthrough.
+Single-file implementation in `yap.py`, plus pure-logic tests in `tests/` (no CI). Run them with `python3 -m pytest tests/` — anaconda's python has pytest, and `tests/conftest.py` stubs `sounddevice`/`evdev` in `sys.modules` before `import yap`, so no audio stack, hardware, or nemo import is touched (the suite runs in ~0.2 s; `pytest` is deliberately **not** in the yap venv). Steps 1–3 of the build order are done (skeleton + CLI + SIGHUP reload + installer + systemd unit). Hot-plug of keyboards is handled in-loop. Frame-RMS VAD landed 2026-05-14; transcript edge cleanup (hallucination scrub), continuation spacing, and the meeting recorder engine landed 2026-07-23. **Still deferred — do not implement unprompted**: single-instance lock, `grab()` to suppress hotkey passthrough.
 
 ## Running
 
@@ -23,6 +23,8 @@ All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `
 - `yap devices` — list input-capable audio devices with the system default flagged.
 - `yap mic [SUBSTRING]` — show current, or set and verify the substring matches a device.
 - `yap hotkey [KEY_NAME]` — show current, or validate + set. Bare names like `F13` auto-prepend `KEY_`.
+- `yap meeting [toggle]` — start/stop a meeting recording on the running daemon (reads the status file, checks pid liveness, sends SIGUSR1, waits for the state flip to confirm and print paths).
+- `yap meeting status` — whether a meeting is recording; if so, elapsed `hh:mm:ss` + file paths. Clear one-line error (exit 1) when no daemon is running.
 - `yap logs [journalctl-args]` — `execvp`s into `journalctl --user -u yap`.
 - `yap restart` — `execvp`s into `systemctl --user restart yap`.
 - `yap help` — usage.
@@ -40,8 +42,23 @@ All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `
 - **Threading model.** `Recorder.start()` / `.stop()` own a lock around `_active` / `_stream` / `_frames`. `_transcribe_and_paste` runs on its own daemon thread so the hotkey loop stays responsive (and so consecutive hold-release cycles aren't serialised on inference).
 - **Min utterance guard + peak-windowed RMS VAD.** Anything under 200 ms of audio is dropped as an accidental bounce. Anything longer is run through `buffer_peak_rms()`, which splits the buffer into 100 ms windows and takes the **loudest** window's RMS — not the mean over the whole buffer. Compared against `silence_rms` (default 0.01 on float32 audio in [-1, 1]); below threshold = skip transcription entirely. The peak-windowed approach matters because the natural use pattern is *press hotkey → pause to think → speak*, which leaves the buffer mostly silent with a short utterance; mean-RMS averages that into apparent silence and rejects real speech (the original 2026-05-14 implementation did this and forced Sean to yell into the mic by 2026-05-18). Peak-windowed: pure ambient stays ~0.002 across every window, but one word in 3 s of dead air hits 0.05+ in the window that contains it — wide gap. Tune `silence_rms` in `config.json` — lower it if quiet speech is getting cut off, raise it if silence still hallucinates.
 - **Transcript edge cleanup (hallucination scrub).** Ported from blurt. `cleanup()` strips backchannel runs (`um`, `uh`, `mm-hmm`, `uh-huh`, `aha`…) from the leading edge, and backchannels **plus** the thanks family (`Thank you for watching`, `Thanks so much`, …) from the trailing edge — Parakeet training-data artifacts from narration corpora. Mid-utterance content is never touched (`"I want to thank you for the gift"` passes through unchanged); whitespace is collapsed. Runs in `_transcribe_and_paste()` between transcription and paste. If cleanup changed the text, the original is logged alongside; if it emptied it, the paste is skipped and logged as `(all hallucination)`.
+- **Sound cues.** `SoundCues` plays a quiet chirp on record start (hotkey press) and stop (release) so mic state is audible without watching logs. Player resolution at construction via `shutil.which`: `paplay` preferred, `canberra-gtk-play -f` as fallback, neither → cues no-op with one stderr warning (a missing sound tool must never break dictation; missing sound *files* degrade the same way). Playback is fire-and-forget `subprocess.Popen` with output to DEVNULL — it must never block the hotkey loop or delay `recorder.start()` (the start cue fires *after* capture starts). `sound_volume` maps to `paplay --volume int(v*65536)`; canberra has no volume flag, so volume only applies with paplay.
+- **Continuation spacing.** `needs_continuation_space()` prepends a joining `" "` when the previous successful paste was < `CONTINUATION_SEC` (15 s, `time.monotonic()`) ago **and** the new transcript starts with a letter/digit — so back-to-back dictations into the same field don't run together as `"Hello.How are you?"`, while punctuation-leading transcripts (deliberate continuations like `". Anyway"`) are left alone. The timestamp is a module-level float (`_last_paste_ts`): module level so it survives the SIGHUP reload loop, and last-writer-wins across transcription threads is fine for a 15 s heuristic — no locking.
 - **SIGHUP reload model is preserved.** `run_daemon()` loads the model once, then runs `hotkey_loop()` inside a `while not stop_event` loop. SIGHUP sets `reload_event`, the hotkey loop returns, the outer loop re-reads `config.json`, re-opens the mic, re-enumerates keyboards, and re-enters. Changing `model` in config requires a full restart — noted intentionally; document this if it surprises a user.
 - **CLI bypass for hot paths.** `_COMMANDS` dispatch happens before `ParakeetASR` is touched. Keep it that way: no top-level `import nemo` anywhere, or `yap devices` starts taking 3 s.
+
+## Meeting recorder
+
+Ported from blurt's `MeetingRecorder` (see `~/tools/blurt/docs/superpowers/specs/2026-06-04-meeting-recorder-design.md`). Long-form capture → chunked live transcript, toggled by **SIGUSR1** to the daemon — day-to-day via `yap meeting` / `yap meeting status`. Output pair `~/Documents/yap-meetings/YYYY-MM-DD-HH-MM-meeting.{wav,txt}`, `-2`/`-3` suffixes if the same minute repeats.
+
+- **Status file.** The daemon writes `$XDG_RUNTIME_DIR/yap/status.json` (fallback `/tmp/yap-$UID/status.json`): `{pid, meeting_active, meeting_started_at, wav_path, txt_path}`. Written at daemon start and on every meeting state change (atomic tmp+rename), removed on clean exit; the CLI treats a dead pid as no-daemon, so stale files are harmless. The runtime dir is created by the daemon — `install.sh` needs nothing.
+
+- **Threading.** `sounddevice.InputStream` callback pushes blocks onto a `queue.Queue`; one worker thread drains it, streams int16 PCM to the WAV, and accumulates `MEETING_CHUNK_SEC` (30 s) chunks. Per chunk: `resample_to_16k` → `buffer_peak_rms` vs `silence_rms` (silent chunks skipped) → `asr.transcribe` → `cleanup()` → append `[hh:mm:ss] text` line (stamp = chunk start offset; silent chunks still advance the clock). `stop()` drains + transcribes the final partial chunk, writes a `— ended HH:MM, duration hh:mm:ss —` footer, and `xdg-open`s the transcript (fire-and-forget).
+- **Crash safety.** The WAV header is hand-written (44-byte PCM16 mono, `_wav_header()`), *not* the stdlib `wave` module: `wave` only fixes up length fields on `close()`, so a crash would leave a 0-length header. We re-patch the header at every chunk flush — `kill -9` mid-meeting loses at most ~30 s of header accounting and both the WAV and the partial transcript stay readable. The txt is opened in append mode per write.
+- **ASR serialization.** `ParakeetASR.transcribe()` takes a module-level `_asr_lock`, so dictation inference and meeting-chunk inference never run concurrently. The lock is per-call, not held across the meeting.
+- **Mutual exclusion on the mic.** While a meeting is active the dictation hotkey is a no-op (logs `dictation disabled during meeting`); starting a meeting while the hotkey is held is refused. One `InputStream` per device.
+- **SIGHUP.** The `MeetingRecorder` is created once per daemon lifetime, outside the reload loop: an active meeting **keeps running across SIGHUP** on the device it started with; only dictation state is rebuilt. SIGTERM mid-meeting finalizes the transcript before exit.
+- **Recording remote participants.** The recorder captures the configured mic. On PipeWire, selecting a monitor source via `yap mic` (e.g. a sink's `.monitor`) captures system audio — the Linux analog of blurt's BlackHole setup. Mic-source (room audio) works fine for calls played through speakers.
 
 ## Config
 
@@ -53,6 +70,9 @@ All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `
 - `model`: HF model id; defaults to `nvidia/parakeet-tdt-0.6b-v2`.
 - `device`: `"cpu"` (default — ~130 ms on a 3 s clip on 14900KF, leaves VRAM free for ComfyUI/Flux) or `"cuda"` (~32 ms but ~5 GB VRAM including activations). Changing requires daemon restart, not SIGHUP reload.
 - `silence_rms`: float, default `0.01`. Frame-RMS VAD threshold; buffers below this are skipped without transcription. SIGHUP-reloadable.
+- `sound_start`: path or `null` (null = no start cue). Default `/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga`. SIGHUP-reloadable.
+- `sound_stop`: path or `null`. Default `/usr/share/sounds/freedesktop/stereo/message.oga`. SIGHUP-reloadable.
+- `sound_volume`: float 0.0–1.0, default `0.3`. Only applies when the player is `paplay` (canberra-gtk-play has no volume flag). SIGHUP-reloadable.
 
 Unknown keys are dropped silently during merge. JSON parse errors fall back to defaults with a warning on stderr.
 
@@ -63,7 +83,6 @@ Default is `KEY_RIGHTCTRL`: a single modifier-class key with no menu-activation 
 ## Known gaps (do not fix unprompted)
 
 - No single-instance lock yet; two daemons can fight over the mic.
-- No continuation-space heuristic (auto-prepend " " when the prior paste was <15 s ago and the new transcript starts with a letter).
 - No device `grab()` — the hotkey still passes through to the focused window, which matters for keys like `KEY_RIGHTALT` (AltGr). Pick a function key to avoid it for now.
 - CLI has no `yap status` — `systemctl --user status yap` handles that.
 

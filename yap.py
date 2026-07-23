@@ -29,14 +29,17 @@ except OSError:
     pass
 
 import json
+import queue
 import re
 import selectors
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -49,6 +52,9 @@ from evdev import ecodes
 CONFIG_PATH = Path.home() / ".config" / "yap" / "config.json"
 TARGET_RATE = 16000  # Parakeet expects 16 kHz mono float32.
 MIN_UTTERANCE_SEC = 0.2  # Anything shorter than this is treated as a bounce.
+CONTINUATION_SEC = 15.0  # Back-to-back dictations within this window get a joining space.
+MEETING_DIR = Path.home() / "Documents" / "yap-meetings"
+MEETING_CHUNK_SEC = 30.0  # Transcribe the meeting in fixed windows of this length.
 
 DEFAULTS: dict = {
     "microphone": None,                 # substring match against sd.query_devices; null = default.
@@ -59,6 +65,9 @@ DEFAULTS: dict = {
     "silence_rms": 0.01,                # Skip transcription if buffer RMS is below this (float32 in [-1, 1]).
                                         # Yeti X silence ≈ 0.002, quiet speech ≈ 0.02+. Prevents Parakeet
                                         # from hallucinating words on accidental hotkey taps.
+    "sound_start": "/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga",  # null = no start cue.
+    "sound_stop": "/usr/share/sounds/freedesktop/stereo/message.oga",               # null = no stop cue.
+    "sound_volume": 0.3,                # 0.0–1.0. Applied via paplay --volume; canberra has no volume flag.
 }
 
 
@@ -103,6 +112,114 @@ def paste_text(session: str, text: str) -> None:
             ["xdotool", "type", "--delay", "8", "--clearmodifiers", "--", text],
             check=False,
         )
+
+
+# --- Status file -----------------------------------------------------------
+# Written by the daemon so the CLI (`yap meeting …`) can find it and see
+# meeting state without touching the heavy import path.
+
+def _status_path() -> Path:
+    run_dir = os.environ.get("XDG_RUNTIME_DIR")
+    base = Path(run_dir) / "yap" if run_dir else Path(f"/tmp/yap-{os.getuid()}")
+    return base / "status.json"
+
+
+def write_status(meeting) -> None:
+    """Best-effort atomic write; daemon state must never depend on it."""
+    try:
+        p = _status_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        active = bool(meeting is not None and meeting.is_active())
+        data = {
+            "pid": os.getpid(),
+            "meeting_active": active,
+            "meeting_started_at": meeting.started_at if active else None,
+            "wav_path": str(meeting.wav_path) if active else None,
+            "txt_path": str(meeting.txt_path) if active else None,
+        }
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(p)
+    except OSError as e:
+        print(f"yap: status file write failed: {e}", file=sys.stderr)
+
+
+def clear_status() -> None:
+    try:
+        _status_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def read_status() -> dict | None:
+    """Status of a *live* daemon, else None (missing/stale/corrupt file)."""
+    try:
+        st = json.loads(_status_path().read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    pid = st.get("pid")
+    if not isinstance(pid, int):
+        return None
+    try:
+        os.kill(pid, 0)  # liveness probe only
+    except (ProcessLookupError, PermissionError):
+        return None
+    return st
+
+
+# --- Sound cues ------------------------------------------------------------
+
+def _resolve_sound_player() -> list[str] | None:
+    """Prefer paplay (PipeWire/Pulse); fall back to canberra-gtk-play."""
+    if shutil.which("paplay"):
+        return ["paplay"]
+    if shutil.which("canberra-gtk-play"):
+        return ["canberra-gtk-play", "-f"]
+    return None
+
+
+class SoundCues:
+    """Fire-and-forget start/stop chirps so mic state is audible.
+
+    A missing player or sound file must never break dictation: both degrade to
+    no-ops with a single warning at construction. Playback is Popen-and-forget —
+    nothing here may block the hotkey loop or delay recorder.start()."""
+
+    def __init__(self, cfg: dict):
+        self._player = _resolve_sound_player()
+        self._volume = min(1.0, max(0.0, float(cfg["sound_volume"])))
+        self._start = self._check_file(cfg["sound_start"])
+        self._stop = self._check_file(cfg["sound_stop"])
+        if self._player is None and (self._start or self._stop):
+            print("yap: neither paplay nor canberra-gtk-play found; sound cues disabled",
+                  file=sys.stderr)
+
+    def _check_file(self, path: str | None) -> Path | None:
+        if not path:
+            return None
+        p = Path(path)
+        if not p.exists():
+            print(f"yap: sound file not found: {p}; cue disabled", file=sys.stderr)
+            return None
+        return p
+
+    def _play(self, path: Path | None) -> None:
+        if self._player is None or path is None:
+            return
+        if self._player[0] == "paplay":
+            cmd = ["paplay", f"--volume={int(self._volume * 65536)}", str(path)]
+        else:
+            cmd = [*self._player, str(path)]
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    def play_start(self) -> None:
+        self._play(self._start)
+
+    def play_stop(self) -> None:
+        self._play(self._stop)
 
 
 # --- Audio capture ---------------------------------------------------------
@@ -205,6 +322,9 @@ class Recorder:
 
 # --- ASR model -------------------------------------------------------------
 
+_asr_lock = threading.Lock()
+
+
 class ParakeetASR:
     """Wrap nemo_toolkit[asr] Parakeet-TDT. Accepts 16 kHz float32 numpy arrays."""
 
@@ -232,6 +352,12 @@ class ParakeetASR:
         print(f"yap: warmup {((time.time() - w0) * 1000):.0f} ms", flush=True)
 
     def transcribe(self, audio_16k_f32: np.ndarray) -> str:
+        # Serialize all inference: dictation and meeting chunks must not run
+        # through the model concurrently.
+        with _asr_lock:
+            return self._transcribe_locked(audio_16k_f32)
+
+    def _transcribe_locked(self, audio_16k_f32: np.ndarray) -> str:
         # NeMo ≥1.18 accepts a list of numpy arrays directly via positional arg.
         out = self.model.transcribe([audio_16k_f32], batch_size=1, verbose=False)
         # Some versions return (hyps, all_hyp); normalise.
@@ -271,6 +397,217 @@ def cleanup(text: str) -> str:
     return text
 
 
+# --- Meeting recorder ------------------------------------------------------
+
+def _fmt_hms(seconds: float) -> str:
+    s = int(seconds)
+    return f"{s // 3600:02d}:{(s % 3600) // 60:02d}:{s % 60:02d}"
+
+
+def meeting_paths(start_dt: datetime, directory: Path = MEETING_DIR) -> tuple[Path, Path]:
+    """Return (txt_path, wav_path) sharing a timestamped stem.
+
+    Disambiguates with -2, -3, … if either file already exists, so two
+    recordings in the same minute never clobber each other.
+    """
+    base = f"{start_dt.strftime('%Y-%m-%d-%H-%M')}-meeting"
+    candidate, n = base, 2
+    while (directory / f"{candidate}.txt").exists() or (directory / f"{candidate}.wav").exists():
+        candidate, n = f"{base}-{n}", n + 1
+    return directory / f"{candidate}.txt", directory / f"{candidate}.wav"
+
+
+def _wav_header(sample_rate: int, data_bytes: int) -> bytes:
+    """44-byte PCM16 mono WAV header. Written by hand (not the wave module) so
+    the length fields can be re-patched while recording — a kill -9 then loses
+    at most one chunk's worth of header accounting instead of leaving the
+    0-length header wave.Wave_write only fixes up on close()."""
+    return (
+        b"RIFF" + struct.pack("<I", 36 + data_bytes) + b"WAVE"
+        + b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, sample_rate, sample_rate * 2, 2, 16)
+        + b"data" + struct.pack("<I", data_bytes)
+    )
+
+
+class MeetingRecorder:
+    """Long-form capture from the mic → chunked live transcript.
+
+    Capture runs on the sounddevice callback thread (blocks pushed to a queue);
+    a worker thread streams them to the WAV as int16 and every MEETING_CHUNK_SEC
+    of audio runs resample → VAD → ASR → cleanup, appending "[hh:mm:ss] text"
+    lines to the .txt with a flush per write. Both files grow incrementally so a
+    crash mid-meeting leaves a playable WAV and a partial transcript.
+    """
+
+    def __init__(self, asr: ParakeetASR):
+        self._asr = asr
+        self._state_lock = threading.Lock()
+        self._active = threading.Event()
+        self._stop_evt = threading.Event()
+        self._queue: queue.Queue[np.ndarray] = queue.Queue()
+        self._stream: sd.InputStream | None = None
+        self._worker: threading.Thread | None = None
+        self._wav_file = None
+        self._wav_bytes = 0
+        self.txt_path: Path | None = None
+        self.wav_path: Path | None = None
+        self.started_at: float | None = None  # epoch, for the CLI status surface
+        self._rate = 0
+        self._silence_rms = 0.01
+        self._chunk: list[np.ndarray] = []
+        self._chunk_samples = 0
+        self._done_samples = 0  # samples already attributed to earlier chunks
+        self._start_mono = 0.0
+        self._done = True
+
+    def is_active(self) -> bool:
+        return self._active.is_set()
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self._start_mono if self.is_active() else 0.0
+
+    def start(self, mic_idx: int | None, mic_rate: int, silence_rms: float) -> bool:
+        """Open outputs + stream and begin recording. False on failure (no state left)."""
+        if self.is_active():
+            return False
+        try:
+            MEETING_DIR.mkdir(parents=True, exist_ok=True)
+            start_dt = datetime.now()
+            self.txt_path, self.wav_path = meeting_paths(start_dt)
+            self.txt_path.write_text(f"Meeting — {start_dt.strftime('%Y-%m-%d %H:%M')}\n\n")
+            self._wav_file = open(self.wav_path, "wb")
+            self._wav_bytes = 0
+            self._wav_file.write(_wav_header(mic_rate, 0))
+            self._rate = mic_rate
+            self._silence_rms = silence_rms
+            self._stop_evt.clear()
+            self._done = False
+            self._chunk, self._chunk_samples, self._done_samples = [], 0, 0
+            self._queue = queue.Queue()
+            self._stream = sd.InputStream(
+                device=mic_idx, samplerate=mic_rate, channels=1, dtype="float32",
+                callback=self._cb,
+            )
+            self._stream.start()
+        except Exception as e:
+            print(f"yap: meeting start failed: {e}", file=sys.stderr)
+            self._close_outputs()
+            self._done = True
+            return False
+        self._start_mono = time.monotonic()
+        self.started_at = time.time()
+        self._worker = threading.Thread(target=self._run, daemon=True)
+        self._worker.start()
+        self._active.set()
+        print(f"yap: meeting recording -> {self.txt_path}", flush=True)
+        return True
+
+    def _cb(self, indata, _frames, _time_info, status):
+        if status:
+            print(f"yap: meeting audio status: {status}", file=sys.stderr)
+        self._queue.put(indata.copy().reshape(-1))
+
+    def _run(self) -> None:
+        chunk_target = int(MEETING_CHUNK_SEC * self._rate)
+        while True:
+            try:
+                block = self._queue.get(timeout=0.1)
+            except queue.Empty:
+                if self._stop_evt.is_set():
+                    break
+                continue
+            try:
+                pcm = (np.clip(block, -1.0, 1.0) * 32767.0).astype("<i2")
+                self._wav_file.write(pcm.tobytes())
+                self._wav_bytes += pcm.nbytes
+            except Exception as e:
+                print(f"yap: meeting wav write: {e}", file=sys.stderr)
+            self._chunk.append(block)
+            self._chunk_samples += len(block)
+            if self._chunk_samples >= chunk_target:
+                self._flush_chunk()
+        self._flush_chunk()
+
+    def _patch_wav_header(self) -> None:
+        try:
+            f = self._wav_file
+            f.flush()
+            pos = f.tell()
+            f.seek(0)
+            f.write(_wav_header(self._rate, self._wav_bytes))
+            f.seek(pos)
+        except Exception as e:
+            print(f"yap: meeting wav header patch: {e}", file=sys.stderr)
+
+    def _flush_chunk(self) -> None:
+        if self._chunk_samples == 0:
+            return
+        audio = np.concatenate(self._chunk)
+        self._chunk, self._chunk_samples = [], 0
+        stamp = _fmt_hms(self._done_samples / self._rate)
+        self._done_samples += len(audio)
+        self._patch_wav_header()  # every ~30 s, so a crash loses ≤1 chunk of header accounting
+        audio16 = resample_to_16k(audio.astype(np.float32, copy=False), self._rate)
+        if buffer_peak_rms(audio16, TARGET_RATE) < self._silence_rms:
+            return
+        try:
+            text = cleanup(self._asr.transcribe(audio16))
+        except Exception as e:
+            # One bad chunk must not end the meeting; the WAV still has the audio.
+            print(f"yap: meeting chunk transcribe: {e}", file=sys.stderr)
+            return
+        if text:
+            try:
+                with open(self.txt_path, "a") as f:
+                    f.write(f"[{stamp}] {text}\n")
+            except Exception as e:
+                print(f"yap: meeting txt write: {e}", file=sys.stderr)
+
+    def stop(self) -> Path | None:
+        """Finalize: stop capture, drain + transcribe the tail, close files,
+        open the transcript. Idempotent."""
+        with self._state_lock:
+            if self._done:
+                return None
+            self._done = True
+        elapsed = time.monotonic() - self._start_mono
+        self._stop_evt.set()
+        if self._stream is not None:
+            try:
+                self._stream.stop(); self._stream.close()
+            except Exception as e:
+                print(f"yap: meeting stream close: {e}", file=sys.stderr)
+            self._stream = None
+        if self._worker is not None:
+            self._worker.join(timeout=120.0)
+            self._worker = None
+        self._close_outputs()
+        txt_path = self.txt_path
+        try:
+            with open(txt_path, "a") as f:
+                f.write(f"\n— ended {datetime.now().strftime('%H:%M')}, "
+                        f"duration {_fmt_hms(elapsed)} —\n")
+        except Exception as e:
+            print(f"yap: meeting footer write: {e}", file=sys.stderr)
+        self._active.clear()
+        print(f"yap: meeting saved -> {txt_path}", flush=True)
+        try:
+            subprocess.Popen(["xdg-open", str(txt_path)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+        return txt_path
+
+    def _close_outputs(self) -> None:
+        if self._wav_file is not None:
+            self._patch_wav_header()
+            try:
+                self._wav_file.close()
+            except Exception:
+                pass
+            self._wav_file = None
+
+
 # --- Hotkey loop (evdev) ---------------------------------------------------
 
 def _enumerate_keyboards() -> list[evdev.InputDevice]:
@@ -289,7 +626,23 @@ def _enumerate_keyboards() -> list[evdev.InputDevice]:
     return keyboards
 
 
+# Monotonic time of the last successful paste. Module-level on purpose: it must
+# survive run_daemon()'s SIGHUP reload loop, and last-writer-wins across the
+# daemon transcription threads is acceptable for a 15 s heuristic.
+_last_paste_ts: float | None = None
+
+
+def needs_continuation_space(text: str, now: float, last_ts: float | None) -> bool:
+    """Joining space between back-to-back dictations, so two utterances into the
+    same field don't run together as 'Hello.How are you?'. Only when the new
+    transcript starts with a letter/digit — punctuation starts are deliberate."""
+    if last_ts is None or now - last_ts > CONTINUATION_SEC:
+        return False
+    return bool(text) and text[0].isalnum()
+
+
 def _transcribe_and_paste(audio: np.ndarray, asr: ParakeetASR, session: str) -> None:
+    global _last_paste_ts
     t0 = time.time()
     try:
         text = asr.transcribe(audio)
@@ -310,14 +663,19 @@ def _transcribe_and_paste(audio: np.ndarray, asr: ParakeetASR, session: str) -> 
         print(f"yap: cleaned {text!r} -> {cleaned!r}")
         text = cleaned
     print(f"yap: [{infer_ms:.0f} ms / {dur_ms:.0f} ms audio] {text}")
+    if needs_continuation_space(text, time.monotonic(), _last_paste_ts):
+        text = " " + text
     p0 = time.time()
     paste_text(session, text)
+    _last_paste_ts = time.monotonic()
     paste_ms = (time.time() - p0) * 1000
     print(f"yap: paste {paste_ms:.0f} ms")
 
 
 def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
-                session: str, silence_rms: float, stop_event: threading.Event,
+                session: str, silence_rms: float, cues: SoundCues,
+                meeting: MeetingRecorder, meeting_toggle: threading.Event,
+                stop_event: threading.Event,
                 reload_event: threading.Event) -> None:
     hotkey_code = getattr(ecodes, hotkey_name, None)
     if hotkey_code is None:
@@ -370,6 +728,16 @@ def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
     pressed = False
     try:
         while not stop_event.is_set() and not reload_event.is_set():
+            if meeting_toggle.is_set():
+                meeting_toggle.clear()
+                if meeting.is_active():
+                    meeting.stop()
+                    cues.play_stop()
+                elif pressed:
+                    print("yap: can't start meeting while dictating", flush=True)
+                elif meeting.start(recorder.mic_idx, recorder.mic_rate, silence_rms):
+                    cues.play_start()
+                write_status(meeting)
             now = time.monotonic()
             if now - last_scan >= rescan_interval:
                 last_scan = now
@@ -401,11 +769,17 @@ def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
                     if ev.type != ecodes.EV_KEY or ev.code != hotkey_code:
                         continue
                     if ev.value == 1 and not pressed:
+                        if meeting.is_active():
+                            # Shared mic: one InputStream per device.
+                            print("yap: dictation disabled during meeting", flush=True)
+                            continue
                         pressed = True
                         recorder.start()
+                        cues.play_start()
                     elif ev.value == 0 and pressed:
                         pressed = False
                         audio = recorder.stop()
+                        cues.play_stop()
                         if audio is None or len(audio) < int(MIN_UTTERANCE_SEC * TARGET_RATE):
                             print("yap: (too short)")
                             continue
@@ -495,6 +869,50 @@ def cmd_restart(_args: list[str]) -> int:
     os.execvp("systemctl", ["systemctl", "--user", "restart", "yap"])
 
 
+def cmd_meeting(args: list[str]) -> int:
+    sub = args[0] if args else "toggle"
+    if sub not in ("toggle", "status"):
+        print(f"yap: unknown meeting subcommand {sub!r} (use: yap meeting [toggle|status])",
+              file=sys.stderr)
+        return 2
+    st = read_status()
+    if st is None:
+        print("yap: no running daemon — start it with `systemctl --user start yap`",
+              file=sys.stderr)
+        return 1
+
+    if sub == "status":
+        if st.get("meeting_active"):
+            print(f"meeting recording for {_fmt_hms(time.time() - st['meeting_started_at'])}")
+            print(f"  wav: {st['wav_path']}")
+            print(f"  txt: {st['txt_path']}")
+        else:
+            print("no meeting recording")
+        return 0
+
+    was_active = bool(st.get("meeting_active"))
+    if was_active:
+        print("stopping meeting…")
+    os.kill(st["pid"], signal.SIGUSR1)
+    # The daemon's hotkey loop notices the signal within ~0.2 s; stopping also
+    # transcribes the final partial chunk, so give it a few seconds.
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        st = read_status()
+        if st is not None and bool(st.get("meeting_active")) != was_active:
+            if st["meeting_active"]:
+                print("started recording ->")
+                print(f"  wav: {st['wav_path']}")
+                print(f"  txt: {st['txt_path']}")
+            else:
+                print("stopped — transcript should open shortly")
+            return 0
+        time.sleep(0.1)
+    print("yap: signal sent but daemon state didn't change — check `yap logs`",
+          file=sys.stderr)
+    return 1
+
+
 def cmd_help(_args: list[str]) -> int:
     print(
         "yap — push-to-talk dictation daemon\n"
@@ -504,6 +922,8 @@ def cmd_help(_args: list[str]) -> int:
         "  yap devices              list input-capable audio devices\n"
         "  yap mic [SUBSTRING]      show or set microphone (empty = system default)\n"
         "  yap hotkey [KEY_NAME]    show or set hotkey (e.g. KEY_RIGHTALT, KEY_F13)\n"
+        "  yap meeting [toggle]     start/stop a meeting recording on the running daemon\n"
+        "  yap meeting status       is a meeting recording? elapsed time + file paths\n"
         "  yap logs [journalctl-args]   follow the systemd user unit journal\n"
         "  yap restart              systemctl --user restart yap\n"
         "  yap help                 this message\n"
@@ -555,20 +975,34 @@ def run_daemon(_args: list[str]) -> int:
 
     stop_event = threading.Event()
     reload_event = threading.Event()
+    meeting_toggle = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop_event.set())
     signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
     signal.signal(signal.SIGHUP, lambda *_: reload_event.set())
+    signal.signal(signal.SIGUSR1, lambda *_: meeting_toggle.set())
+
+    # One MeetingRecorder for the daemon's lifetime: an active meeting keeps
+    # running across SIGHUP reloads (it owns its InputStream on the device it
+    # started with; only dictation state is rebuilt per reload cycle).
+    meeting = MeetingRecorder(asr)
+    write_status(meeting)
 
     while not stop_event.is_set():
         cfg = load_config()
         mic_idx, mic_rate, mic_name = find_mic(cfg["microphone"])
         print(f"yap: mic [{mic_idx}] {mic_name} @ {mic_rate} Hz", flush=True)
         recorder = Recorder(mic_idx, mic_rate)
+        cues = SoundCues(cfg)
         hotkey_loop(cfg["hotkey"], recorder, asr, session,
-                    float(cfg["silence_rms"]), stop_event, reload_event)
+                    float(cfg["silence_rms"]), cues, meeting, meeting_toggle,
+                    stop_event, reload_event)
         if reload_event.is_set():
             reload_event.clear()
             print("yap: SIGHUP — reloading config", flush=True)
+    if meeting.is_active():
+        # SIGTERM mid-meeting (systemctl stop/restart): finalize the transcript.
+        meeting.stop()
+    clear_status()
     return 0
 
 
@@ -578,6 +1012,7 @@ _COMMANDS = {
     "devices": lambda a: cmd_devices(),
     "mic": cmd_mic,
     "hotkey": cmd_hotkey,
+    "meeting": cmd_meeting,
     "logs": cmd_logs,
     "restart": cmd_restart,
     "help": cmd_help,
