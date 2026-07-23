@@ -114,6 +114,59 @@ def paste_text(session: str, text: str) -> None:
         )
 
 
+# --- Status file -----------------------------------------------------------
+# Written by the daemon so the CLI (`yap meeting …`) can find it and see
+# meeting state without touching the heavy import path.
+
+def _status_path() -> Path:
+    run_dir = os.environ.get("XDG_RUNTIME_DIR")
+    base = Path(run_dir) / "yap" if run_dir else Path(f"/tmp/yap-{os.getuid()}")
+    return base / "status.json"
+
+
+def write_status(meeting) -> None:
+    """Best-effort atomic write; daemon state must never depend on it."""
+    try:
+        p = _status_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        active = bool(meeting is not None and meeting.is_active())
+        data = {
+            "pid": os.getpid(),
+            "meeting_active": active,
+            "meeting_started_at": meeting.started_at if active else None,
+            "wav_path": str(meeting.wav_path) if active else None,
+            "txt_path": str(meeting.txt_path) if active else None,
+        }
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(p)
+    except OSError as e:
+        print(f"yap: status file write failed: {e}", file=sys.stderr)
+
+
+def clear_status() -> None:
+    try:
+        _status_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def read_status() -> dict | None:
+    """Status of a *live* daemon, else None (missing/stale/corrupt file)."""
+    try:
+        st = json.loads(_status_path().read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    pid = st.get("pid")
+    if not isinstance(pid, int):
+        return None
+    try:
+        os.kill(pid, 0)  # liveness probe only
+    except (ProcessLookupError, PermissionError):
+        return None
+    return st
+
+
 # --- Sound cues ------------------------------------------------------------
 
 def _resolve_sound_player() -> list[str] | None:
@@ -396,7 +449,9 @@ class MeetingRecorder:
         self._worker: threading.Thread | None = None
         self._wav_file = None
         self._wav_bytes = 0
-        self._txt_path: Path | None = None
+        self.txt_path: Path | None = None
+        self.wav_path: Path | None = None
+        self.started_at: float | None = None  # epoch, for the CLI status surface
         self._rate = 0
         self._silence_rms = 0.01
         self._chunk: list[np.ndarray] = []
@@ -418,9 +473,9 @@ class MeetingRecorder:
         try:
             MEETING_DIR.mkdir(parents=True, exist_ok=True)
             start_dt = datetime.now()
-            self._txt_path, wav_path = meeting_paths(start_dt)
-            self._txt_path.write_text(f"Meeting — {start_dt.strftime('%Y-%m-%d %H:%M')}\n\n")
-            self._wav_file = open(wav_path, "wb")
+            self.txt_path, self.wav_path = meeting_paths(start_dt)
+            self.txt_path.write_text(f"Meeting — {start_dt.strftime('%Y-%m-%d %H:%M')}\n\n")
+            self._wav_file = open(self.wav_path, "wb")
             self._wav_bytes = 0
             self._wav_file.write(_wav_header(mic_rate, 0))
             self._rate = mic_rate
@@ -440,10 +495,11 @@ class MeetingRecorder:
             self._done = True
             return False
         self._start_mono = time.monotonic()
+        self.started_at = time.time()
         self._worker = threading.Thread(target=self._run, daemon=True)
         self._worker.start()
         self._active.set()
-        print(f"yap: meeting recording -> {self._txt_path}", flush=True)
+        print(f"yap: meeting recording -> {self.txt_path}", flush=True)
         return True
 
     def _cb(self, indata, _frames, _time_info, status):
@@ -502,7 +558,7 @@ class MeetingRecorder:
             return
         if text:
             try:
-                with open(self._txt_path, "a") as f:
+                with open(self.txt_path, "a") as f:
                     f.write(f"[{stamp}] {text}\n")
             except Exception as e:
                 print(f"yap: meeting txt write: {e}", file=sys.stderr)
@@ -526,7 +582,7 @@ class MeetingRecorder:
             self._worker.join(timeout=120.0)
             self._worker = None
         self._close_outputs()
-        txt_path = self._txt_path
+        txt_path = self.txt_path
         try:
             with open(txt_path, "a") as f:
                 f.write(f"\n— ended {datetime.now().strftime('%H:%M')}, "
@@ -681,6 +737,7 @@ def hotkey_loop(hotkey_name: str, recorder: Recorder, asr: ParakeetASR,
                     print("yap: can't start meeting while dictating", flush=True)
                 elif meeting.start(recorder.mic_idx, recorder.mic_rate, silence_rms):
                     cues.play_start()
+                write_status(meeting)
             now = time.monotonic()
             if now - last_scan >= rescan_interval:
                 last_scan = now
@@ -812,6 +869,50 @@ def cmd_restart(_args: list[str]) -> int:
     os.execvp("systemctl", ["systemctl", "--user", "restart", "yap"])
 
 
+def cmd_meeting(args: list[str]) -> int:
+    sub = args[0] if args else "toggle"
+    if sub not in ("toggle", "status"):
+        print(f"yap: unknown meeting subcommand {sub!r} (use: yap meeting [toggle|status])",
+              file=sys.stderr)
+        return 2
+    st = read_status()
+    if st is None:
+        print("yap: no running daemon — start it with `systemctl --user start yap`",
+              file=sys.stderr)
+        return 1
+
+    if sub == "status":
+        if st.get("meeting_active"):
+            print(f"meeting recording for {_fmt_hms(time.time() - st['meeting_started_at'])}")
+            print(f"  wav: {st['wav_path']}")
+            print(f"  txt: {st['txt_path']}")
+        else:
+            print("no meeting recording")
+        return 0
+
+    was_active = bool(st.get("meeting_active"))
+    if was_active:
+        print("stopping meeting…")
+    os.kill(st["pid"], signal.SIGUSR1)
+    # The daemon's hotkey loop notices the signal within ~0.2 s; stopping also
+    # transcribes the final partial chunk, so give it a few seconds.
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        st = read_status()
+        if st is not None and bool(st.get("meeting_active")) != was_active:
+            if st["meeting_active"]:
+                print("started recording ->")
+                print(f"  wav: {st['wav_path']}")
+                print(f"  txt: {st['txt_path']}")
+            else:
+                print("stopped — transcript should open shortly")
+            return 0
+        time.sleep(0.1)
+    print("yap: signal sent but daemon state didn't change — check `yap logs`",
+          file=sys.stderr)
+    return 1
+
+
 def cmd_help(_args: list[str]) -> int:
     print(
         "yap — push-to-talk dictation daemon\n"
@@ -821,6 +922,8 @@ def cmd_help(_args: list[str]) -> int:
         "  yap devices              list input-capable audio devices\n"
         "  yap mic [SUBSTRING]      show or set microphone (empty = system default)\n"
         "  yap hotkey [KEY_NAME]    show or set hotkey (e.g. KEY_RIGHTALT, KEY_F13)\n"
+        "  yap meeting [toggle]     start/stop a meeting recording on the running daemon\n"
+        "  yap meeting status       is a meeting recording? elapsed time + file paths\n"
         "  yap logs [journalctl-args]   follow the systemd user unit journal\n"
         "  yap restart              systemctl --user restart yap\n"
         "  yap help                 this message\n"
@@ -882,6 +985,7 @@ def run_daemon(_args: list[str]) -> int:
     # running across SIGHUP reloads (it owns its InputStream on the device it
     # started with; only dictation state is rebuilt per reload cycle).
     meeting = MeetingRecorder(asr)
+    write_status(meeting)
 
     while not stop_event.is_set():
         cfg = load_config()
@@ -898,6 +1002,7 @@ def run_daemon(_args: list[str]) -> int:
     if meeting.is_active():
         # SIGTERM mid-meeting (systemctl stop/restart): finalize the transcript.
         meeting.stop()
+    clear_status()
     return 0
 
 
@@ -907,6 +1012,7 @@ _COMMANDS = {
     "devices": lambda a: cmd_devices(),
     "mic": cmd_mic,
     "hotkey": cmd_hotkey,
+    "meeting": cmd_meeting,
     "logs": cmd_logs,
     "restart": cmd_restart,
     "help": cmd_help,
