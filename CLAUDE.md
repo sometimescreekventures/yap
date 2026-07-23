@@ -6,7 +6,7 @@ Guidance for Claude Code when working on this repo.
 
 Linux push-to-talk dictation daemon. Hold the configured hotkey, speak, release — Parakeet-TDT-0.6B-v2 transcribes and the result is typed into the focused window via `xdotool type` (X11) or `ydotool type` (Wayland). Coexists with `~/tools/whisper/dictate.py` (Super+Space, faster-whisper). Yap runs on a different hotkey; **do not modify anything under `~/tools/whisper/`**.
 
-Single-file implementation in `yap.py`. No tests, no CI. Steps 1–3 of the build order are done (skeleton + CLI + SIGHUP reload + installer + systemd unit). Hot-plug of keyboards is handled in-loop. **Still deferred — do not implement unprompted**: VAD, trailer-hallucination scrub, continuation-space heuristic, single-instance lock, `grab()` to suppress hotkey passthrough.
+Single-file implementation in `yap.py`. No tests, no CI. Steps 1–3 of the build order are done (skeleton + CLI + SIGHUP reload + installer + systemd unit). Hot-plug of keyboards is handled in-loop. Frame-RMS VAD landed 2026-05-14. **Still deferred — do not implement unprompted**: trailer-hallucination scrub, continuation-space heuristic, single-instance lock, `grab()` to suppress hotkey passthrough.
 
 ## Running
 
@@ -38,7 +38,7 @@ All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `
 - **ALSA silencer via ctypes.** Same pattern as `~/tools/whisper/dictate.py`. Must run before `import sounddevice`, otherwise the JACK/ALSA log spam returns.
 - **Typed keystrokes, not clipboard paste.** `paste_text()` calls `xdotool type` on X11 or `ydotool type` on Wayland, matching the companion whisper-input's proven path. We tried clipboard+Ctrl+V first; it broke in two real apps simultaneously — Claude Code (CLI in a terminal) binds Ctrl+V to paste-image and reports "no image found" on text clipboards, and Signal Desktop (Electron) silently ignored synthetic Ctrl+V from xdotool. Typing avoids both. Parakeet transcripts are short enough that 8 ms/char is unnoticeable. `xclip` / `wl-copy` are no longer required.
 - **Threading model.** `Recorder.start()` / `.stop()` own a lock around `_active` / `_stream` / `_frames`. `_transcribe_and_paste` runs on its own daemon thread so the hotkey loop stays responsive (and so consecutive hold-release cycles aren't serialised on inference).
-- **Min utterance guard.** Anything under 200 ms of audio is treated as an accidental bounce and dropped without hitting the model. Step-4 polish will replace this with a frame-RMS VAD.
+- **Min utterance guard + peak-windowed RMS VAD.** Anything under 200 ms of audio is dropped as an accidental bounce. Anything longer is run through `buffer_peak_rms()`, which splits the buffer into 100 ms windows and takes the **loudest** window's RMS — not the mean over the whole buffer. Compared against `silence_rms` (default 0.01 on float32 audio in [-1, 1]); below threshold = skip transcription entirely. The peak-windowed approach matters because the natural use pattern is *press hotkey → pause to think → speak*, which leaves the buffer mostly silent with a short utterance; mean-RMS averages that into apparent silence and rejects real speech (the original 2026-05-14 implementation did this and forced Sean to yell into the mic by 2026-05-18). Peak-windowed: pure ambient stays ~0.002 across every window, but one word in 3 s of dead air hits 0.05+ in the window that contains it — wide gap. Tune `silence_rms` in `config.json` — lower it if quiet speech is getting cut off, raise it if silence still hallucinates.
 - **SIGHUP reload model is preserved.** `run_daemon()` loads the model once, then runs `hotkey_loop()` inside a `while not stop_event` loop. SIGHUP sets `reload_event`, the hotkey loop returns, the outer loop re-reads `config.json`, re-opens the mic, re-enumerates keyboards, and re-enters. Changing `model` in config requires a full restart — noted intentionally; document this if it surprises a user.
 - **CLI bypass for hot paths.** `_COMMANDS` dispatch happens before `ParakeetASR` is touched. Keep it that way: no top-level `import nemo` anywhere, or `yap devices` starts taking 3 s.
 
@@ -51,6 +51,7 @@ All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `
 - `paste`: `"type"` (only supported value in v1).
 - `model`: HF model id; defaults to `nvidia/parakeet-tdt-0.6b-v2`.
 - `device`: `"cpu"` (default — ~130 ms on a 3 s clip on 14900KF, leaves VRAM free for ComfyUI/Flux) or `"cuda"` (~32 ms but ~5 GB VRAM including activations). Changing requires daemon restart, not SIGHUP reload.
+- `silence_rms`: float, default `0.01`. Frame-RMS VAD threshold; buffers below this are skipped without transcription. SIGHUP-reloadable.
 
 Unknown keys are dropped silently during merge. JSON parse errors fall back to defaults with a warning on stderr.
 
@@ -61,7 +62,7 @@ Default is `KEY_RIGHTCTRL`: a single modifier-class key with no menu-activation 
 ## Known gaps (do not fix unprompted)
 
 - No single-instance lock yet; two daemons can fight over the mic.
-- No VAD or trailer-hallucination scrub — step-4 polish.
+- No trailer-hallucination scrub — Parakeet can still emit spurious tokens *within* real speech (especially trailing "thanks"/"you"). Frame-RMS VAD handles only the silence-on-buffer case.
 - No continuation-space heuristic (auto-prepend " " when the prior paste was <15 s ago and the new transcript starts with a letter).
 - No device `grab()` — the hotkey still passes through to the focused window, which matters for keys like `KEY_RIGHTALT` (AltGr). Pick a function key to avoid it for now.
 - CLI has no `yap status` — `systemctl --user status yap` handles that.

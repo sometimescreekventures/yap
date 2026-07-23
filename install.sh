@@ -8,7 +8,6 @@ VENV_DIR="${HOME}/.local/share/yap"
 BIN_DIR="${HOME}/.local/bin"
 CONFIG_DIR="${HOME}/.config/yap"
 UNIT_DIR="${HOME}/.config/systemd/user"
-DISPLAY_VALUE="${DISPLAY:-:0}"
 
 say() { printf 'yap: %s\n' "$*"; }
 warn() { printf 'yap: %s\n' "$*" >&2; }
@@ -90,8 +89,6 @@ ExecStart=${VENV_DIR}/bin/python ${REPO_DIR}/yap.py
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
 RestartSec=3
-Environment=DISPLAY=${DISPLAY_VALUE}
-Environment=XAUTHORITY=%h/.Xauthority
 Environment=PYTHONUNBUFFERED=1
 
 [Install]
@@ -99,7 +96,7 @@ WantedBy=graphical-session.target
 EOF
 
 systemctl --user daemon-reload
-say "installed unit at ${UNIT_DIR}/yap.service (DISPLAY=${DISPLAY_VALUE})"
+say "installed unit at ${UNIT_DIR}/yap.service (DISPLAY inherited from graphical-session.target)"
 
 # 8. Summary.
 printf '\n'
