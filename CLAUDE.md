@@ -6,7 +6,7 @@ Guidance for Claude Code when working on this repo.
 
 Linux push-to-talk dictation daemon. Hold the configured hotkey, speak, release — Parakeet-TDT-0.6B-v2 transcribes and the result is typed into the focused window via `xdotool type` (X11) or `ydotool type` (Wayland). Coexists with `~/tools/whisper/dictate.py` (Super+Space, faster-whisper). Yap runs on a different hotkey; **do not modify anything under `~/tools/whisper/`**.
 
-Single-file implementation in `yap.py`, plus pure-logic tests in `tests/` (no CI). Run them with `python3 -m pytest tests/` — anaconda's python has pytest, and `tests/conftest.py` stubs `sounddevice`/`evdev` in `sys.modules` before `import yap`, so no audio stack, hardware, or nemo import is touched (the suite runs in ~0.2 s; `pytest` is deliberately **not** in the yap venv). Steps 1–3 of the build order are done (skeleton + CLI + SIGHUP reload + installer + systemd unit). Hot-plug of keyboards is handled in-loop. Frame-RMS VAD landed 2026-05-14; transcript edge cleanup (hallucination scrub), continuation spacing, and the meeting recorder engine landed 2026-07-23. **Still deferred — do not implement unprompted**: single-instance lock, `grab()` to suppress hotkey passthrough.
+Implementation is `yap.py` (daemon + CLI) plus `yap_tray.py` (tray icon — deliberately a second file: it runs on **system** python, see the Tray section) and pure-logic tests in `tests/` (no CI). Run them with `python3 -m pytest tests/` — anaconda's python has pytest, and `tests/conftest.py` stubs `sounddevice`/`evdev` in `sys.modules` before `import yap`, so no audio stack, hardware, or nemo import is touched (the suite runs in ~0.2 s; `pytest` is deliberately **not** in the yap venv). Steps 1–3 of the build order are done (skeleton + CLI + SIGHUP reload + installer + systemd unit). Hot-plug of keyboards is handled in-loop. Frame-RMS VAD landed 2026-05-14; transcript edge cleanup (hallucination scrub), continuation spacing, and the meeting recorder engine landed 2026-07-23. **Still deferred — do not implement unprompted**: single-instance lock, `grab()` to suppress hotkey passthrough.
 
 ## Running
 
@@ -25,7 +25,10 @@ All subcommands are dispatched before the heavy NeMo import, so `yap devices`, `
 - `yap hotkey [ACTION] [KEY_NAME|none]` — per-action hotkeys (`dictate`, `meeting`). No args = show all. `yap hotkey KEY_F13` (no action) sets `dictate` for pre-map compatibility. Bare names like `F13` auto-prepend `KEY_`; collisions across actions are refused; `dictate` can't be unbound.
 - `yap meeting [toggle]` — start/stop a meeting recording on the running daemon (reads the status file, checks pid liveness, sends SIGUSR1, waits for the state flip to confirm and print paths).
 - `yap meeting status` — whether a meeting is recording; if so, elapsed `hh:mm:ss` + file paths. Clear one-line error (exit 1) when no daemon is running.
-- `yap status` — one-screen daemon overview from the status file: pid/version, mic, hotkey bindings, dictating flag, meeting state, pending update. Same no-daemon error/exit 1.
+- `yap status` — one-screen daemon overview from the status file: pid/version/channel, mic, hotkey bindings, dictating flag, meeting state, pending update. Same no-daemon error/exit 1.
+- `yap version` — running version tag (else short SHA) + update channel.
+- `yap update [--check|--auto]` — apply (or just report) the channel's release. `--auto` is the quiet timer mode.
+- `yap channel [bark|growl]` — show or switch the update channel.
 - `yap logs [journalctl-args]` — `execvp`s into `journalctl --user -u yap`.
 - `yap restart` — `execvp`s into `systemctl --user restart yap`.
 - `yap help` — usage.
@@ -85,6 +88,10 @@ Ported from blurt's shout/mumble model (see `docs/specs/2026-07-23-linux-product
 ## Self-update
 
 `yap update` resolves the configured channel tag to a SHA **once**, `git reset --hard`s to it, re-runs `install.sh` as the dependency-sync step (idempotent, ~2 s no-op when deps are unchanged), then `systemctl --user restart yap`. `yap update --check` reports only. Guards, all tested: dirty tree, not on `main`, missing channel tag ("cut a release first"), and meeting-in-progress (read from the status file; refuses rather than killing a recording). `sync_failed` leaves the tree on the new SHA with the error surfaced — manual recovery is rerunning `install.sh` or `git reset --hard` back. The daemon runs a background check at startup and writes the result into the status file's `update` slot (surfaced by `yap status` and the tray). Unattended mode: `yap-update.timer` (daily, `update --auto`) is installed by `install.sh` but **disabled by default** — auto-updating a keystroke-injecting daemon is an explicit opt-in (`systemctl --user enable --now yap-update.timer`).
+
+## Tray icon
+
+`yap_tray.py` runs on **`/usr/bin/python3`** (system python — PyGObject is a system dist-package the venv can't see, and the GTK main loop stays out of the audio daemon), under its own `yap-tray.service`. It must never `import yap`. Contracts: **read** = the status file polled at 2 Hz (icon states: idle / dictating / meeting / daemon-down, SVGs in `icons/` via `set_icon_theme_path`); **write** = shelling out to the `yap` CLI (`meeting`, `mic`, `hotkey`, `channel`, `update`) + `systemctl --user reload yap` — no bespoke IPC. Menu: meeting toggle with a live elapsed label, mic picker (parses `yap devices`), per-action hotkey pickers (keys bound to the other action are greyed), version line, blurt-style update item state machine, channel submenu, restart daemon, quit tray. Submenus rebuild on open so they reflect live state. Prerequisite (checked by `install.sh`, warned not installed): `gir1.2-ayatanaappindicator3-0.1`; without it (or gi at all) the module still imports — pure helpers are unit-tested on gi-less pythons — and `main()` exits 1 with the apt hint. GNOME renders it via the default-enabled ubuntu-appindicators extension.
 
 ## Hotkey collisions — watch out
 

@@ -1168,6 +1168,22 @@ def cmd_meeting(args: list[str]) -> int:
     return 1
 
 
+def cmd_channel(args: list[str]) -> int:
+    cfg = load_config()
+    if not args:
+        print(cfg["update_channel"])
+        return 0
+    ch = args[0].lower()
+    if ch not in UPDATE_CHANNELS:
+        print(f"yap: unknown channel {ch!r} (use: {' | '.join(UPDATE_CHANNELS)})",
+              file=sys.stderr)
+        return 2
+    cfg["update_channel"] = ch
+    save_config(cfg)
+    print(f"yap: update channel = {ch} — see what it offers with `yap update --check`")
+    return 0
+
+
 def cmd_version(_args: list[str]) -> int:
     print(f"yap {current_version()} · {load_config()['update_channel']}")
     return 0
@@ -1212,6 +1228,7 @@ def cmd_help(_args: list[str]) -> int:
         "  yap status               daemon/mic/hotkeys/dictating/meeting at a glance\n"
         "  yap version              running version + update channel (bark/growl)\n"
         "  yap update [--check]     update to the channel's release (--check: report only)\n"
+        "  yap channel [bark|growl] show or switch the update channel\n"
         "  yap meeting [toggle]     start/stop a meeting recording on the running daemon\n"
         "  yap meeting status       is a meeting recording? elapsed time + file paths\n"
         "  yap logs [journalctl-args]   follow the systemd user unit journal\n"
@@ -1313,6 +1330,7 @@ _COMMANDS = {
     "version": cmd_version,
     "--version": cmd_version,
     "update": cmd_update,
+    "channel": cmd_channel,
     "logs": cmd_logs,
     "restart": cmd_restart,
     "help": cmd_help,

@@ -119,9 +119,30 @@ RandomizedDelaySec=1h
 WantedBy=timers.target
 EOF
 
+# 7c. Tray unit. Runs on SYSTEM python (PyGObject lives there, not in the venv).
+cat >"${UNIT_DIR}/yap-tray.service" <<EOF
+[Unit]
+Description=yap tray icon
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 ${REPO_DIR}/yap_tray.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+if ! /usr/bin/python3 -c 'import gi; gi.require_version("AyatanaAppIndicator3", "0.1")' 2>/dev/null; then
+    warn "tray prerequisite missing; install with:"
+    warn "    sudo apt install gir1.2-ayatanaappindicator3-0.1"
+fi
+
 systemctl --user daemon-reload
 say "installed unit at ${UNIT_DIR}/yap.service (DISPLAY inherited from graphical-session.target)"
 say "unattended updates are OFF; opt in with:  systemctl --user enable --now yap-update.timer"
+say "tray icon: systemctl --user enable --now yap-tray"
 
 # 8. Summary.
 printf '\n'
