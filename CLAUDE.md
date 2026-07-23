@@ -74,8 +74,13 @@ Ported from blurt's `MeetingRecorder` (see `~/tools/blurt/docs/superpowers/specs
 - `sound_start`: path or `null` (null = no start cue). Default `/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga`. SIGHUP-reloadable.
 - `sound_stop`: path or `null`. Default `/usr/share/sounds/freedesktop/stereo/message.oga`. SIGHUP-reloadable.
 - `sound_volume`: float 0.0–1.0, default `0.3`. Only applies when the player is `paplay` (canberra-gtk-play has no volume flag). SIGHUP-reloadable.
+- `update_channel`: `"bark"` (stable, default) or `"growl"` (beta). Unknown values warn and fall back to `bark`. SIGHUP-reloadable.
 
 Unknown keys are dropped silently during merge. JSON parse errors fall back to defaults with a warning on stderr.
+
+## Releases
+
+Ported from blurt's shout/mumble model (see `docs/specs/2026-07-23-linux-product-design.md`). Every release is an immutable `vX.Y.Z` annotated tag + a GitHub Release; two floating channel tags say what each channel runs: **`bark`** = stable (default), **`growl`** = beta. `./release.sh` (needs authenticated `gh`, clean `main` matching origin): bare/`--minor`/`--major` cuts a beta (tag + prerelease + move `growl`); `promote` re-points `bark` at `growl`'s commit and flips the release to latest — promotion never rebuilds; `status` shows both channels + unreleased count. `yap version` prints the running tag (else short SHA) and channel.
 
 ## Hotkey collisions — watch out
 

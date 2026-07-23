@@ -57,6 +57,7 @@ MEETING_DIR = Path.home() / "Documents" / "yap-meetings"
 MEETING_CHUNK_SEC = 30.0  # Transcribe the meeting in fixed windows of this length.
 
 HOTKEY_ACTIONS = ("dictate", "meeting")  # dictate = press-and-hold; meeting = tap to toggle.
+UPDATE_CHANNELS = ("bark", "growl")      # bark = stable (default), growl = beta. Floating git tags.
 
 DEFAULTS: dict = {
     "microphone": None,                 # substring match against sd.query_devices; null = default.
@@ -73,6 +74,7 @@ DEFAULTS: dict = {
     "sound_start": "/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga",  # null = no start cue.
     "sound_stop": "/usr/share/sounds/freedesktop/stereo/message.oga",               # null = no stop cue.
     "sound_volume": 0.3,                # 0.0–1.0. Applied via paplay --volume; canberra has no volume flag.
+    "update_channel": "bark",           # "bark" (stable) or "growl" (beta). See release.sh.
 }
 
 
@@ -118,6 +120,10 @@ def load_config() -> dict:
     cfg["hotkeys"], warnings = merge_hotkeys(user.get("hotkeys"), user.get("hotkey"))
     for w in warnings:
         print(f"yap: {w}", file=sys.stderr)
+    if cfg["update_channel"] not in UPDATE_CHANNELS:
+        print(f"yap: unknown update_channel {cfg['update_channel']!r}; "
+              f"using {DEFAULTS['update_channel']!r}", file=sys.stderr)
+        cfg["update_channel"] = DEFAULTS["update_channel"]
     return cfg
 
 
@@ -200,6 +206,7 @@ STATUS: dict = {
     "mic": None,          # active mic name
     "hotkeys": None,      # active hotkeys map
     "dictating": False,   # hotkey currently held
+    "channel": None,      # active update_channel
     "update": None,       # {"status", "version", "behind"} once the checker runs
 }
 
@@ -214,6 +221,7 @@ def write_status() -> None:
         data = {
             "pid": os.getpid(),
             "version": current_version(),
+            "channel": STATUS["channel"],
             "mic": STATUS["mic"],
             "hotkeys": STATUS["hotkeys"],
             "dictating": STATUS["dictating"],
@@ -1057,13 +1065,19 @@ def cmd_meeting(args: list[str]) -> int:
     return 1
 
 
+def cmd_version(_args: list[str]) -> int:
+    print(f"yap {current_version()} · {load_config()['update_channel']}")
+    return 0
+
+
 def cmd_status(_args: list[str]) -> int:
     st = read_status()
     if st is None:
         print("yap: no running daemon — start it with `systemctl --user start yap`",
               file=sys.stderr)
         return 1
-    print(f"daemon     pid {st['pid']} · {st.get('version', '?')}")
+    channel = f" · {st['channel']}" if st.get("channel") else ""
+    print(f"daemon     pid {st['pid']} · {st.get('version', '?')}{channel}")
     print(f"mic        {st.get('mic') or 'default'}")
     hotkeys = st.get("hotkeys") or {}
     print("hotkeys    " + "  ".join(
@@ -1093,6 +1107,7 @@ def cmd_help(_args: list[str]) -> int:
         "                           actions: dictate (hold), meeting (tap toggle)\n"
         "                           `yap hotkey F13` sets dictate (shorthand)\n"
         "  yap status               daemon/mic/hotkeys/dictating/meeting at a glance\n"
+        "  yap version              running version + update channel (bark/growl)\n"
         "  yap meeting [toggle]     start/stop a meeting recording on the running daemon\n"
         "  yap meeting status       is a meeting recording? elapsed time + file paths\n"
         "  yap logs [journalctl-args]   follow the systemd user unit journal\n"
@@ -1166,6 +1181,7 @@ def run_daemon(_args: list[str]) -> int:
         recorder = Recorder(mic_idx, mic_rate)
         cues = SoundCues(cfg)
         STATUS["mic"], STATUS["hotkeys"] = mic_name, cfg["hotkeys"]
+        STATUS["channel"] = cfg["update_channel"]
         write_status()
         hotkey_loop(cfg["hotkeys"], recorder, asr, session,
                     float(cfg["silence_rms"]), cues, meeting, meeting_toggle,
@@ -1188,6 +1204,8 @@ _COMMANDS = {
     "hotkey": cmd_hotkey,
     "meeting": cmd_meeting,
     "status": cmd_status,
+    "version": cmd_version,
+    "--version": cmd_version,
     "logs": cmd_logs,
     "restart": cmd_restart,
     "help": cmd_help,
