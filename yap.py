@@ -204,6 +204,7 @@ def _status_path() -> Path:
 STATUS: dict = {
     "meeting": None,      # MeetingRecorder | None
     "mic": None,          # active mic name
+    "devices": None,      # input-capable device names (for the tray's mic picker)
     "hotkeys": None,      # active hotkeys map
     "dictating": False,   # hotkey currently held
     "channel": None,      # active update_channel
@@ -223,6 +224,7 @@ def write_status() -> None:
             "version": current_version(),
             "channel": STATUS["channel"],
             "mic": STATUS["mic"],
+            "devices": STATUS["devices"],
             "hotkeys": STATUS["hotkeys"],
             "dictating": STATUS["dictating"],
             "update": STATUS["update"],
@@ -1305,6 +1307,14 @@ def run_daemon(_args: list[str]) -> int:
         cues = SoundCues(cfg)
         STATUS["mic"], STATUS["hotkeys"] = mic_name, cfg["hotkeys"]
         STATUS["channel"] = cfg["update_channel"]
+        try:
+            # Published for the tray's mic picker: enumerating in-process costs
+            # ~μs here, vs ~2.6 s of venv-python import CPU per `yap devices`
+            # subprocess (which melted the tray at 2 calls/30 s).
+            STATUS["devices"] = [d["name"] for d in sd.query_devices()
+                                 if d["max_input_channels"] > 0]
+        except Exception:
+            STATUS["devices"] = None
         write_status()
         hotkey_loop(cfg["hotkeys"], recorder, asr, session,
                     float(cfg["silence_rms"]), cues, meeting, meeting_toggle,
