@@ -1,72 +1,69 @@
-# yap
+# yap 🎙️
 
-Linux push-to-talk dictation. Hold a key, speak, release — your speech is transcribed locally by [Parakeet-TDT-0.6B-v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) and **typed into whatever window is focused**. Nothing leaves your machine.
+**Talk to your Linux machine. It types.**
 
-Also on board: a meeting recorder that live-transcribes long-form audio, a tray icon, staged beta/stable release channels, and one-command self-update.
+Hold a key. Say what you're thinking. Release. Your words appear at your cursor — in your editor, your terminal, your browser, your AI chat — transcribed in a couple hundred milliseconds by a state-of-the-art speech model running **entirely on your own machine**.
 
-## Install (one line)
+No cloud. No account. No subscription. No audio ever leaving your computer.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sometimescreekventures/yap/main/bootstrap.sh | bash
 ```
 
-That's the whole thing. The script is idempotent (safe to re-run) and does, in order: installs the few system packages that are missing (`git`, `xdotool`/`ydotool`, the tray's AppIndicator typelib — the only `sudo` steps, and it tells you before each), adds you to the `input` group if needed, clones this repo to `~/tools/yap`, pins a fresh install to the latest **stable release**, builds a dedicated venv (~200 MB of Python deps), and enables the daemon + tray under systemd.
+## Why this exists
 
-Two first-run facts worth knowing:
+You speak at 150 words a minute and type at maybe 60. That gap used to not matter much — until talking to AI became half of how we work. Prompts, notes, replies, thinking out loud: it's all long-form text where your typing speed is the bottleneck, and where a slightly rambling sentence costs nothing because the model on the other end understands you anyway.
 
-- **If it added you to the `input` group, you must log out and back in once.** It says so loudly and arranges for yap to auto-start on that next login. (This is a hard requirement of reading keyboards via evdev — `newgrp` is not enough for systemd services.)
-- The first daemon start downloads the Parakeet model (~630 MB, int8 ONNX) from Hugging Face. `yap logs` shows progress; the tray icon flips from "down" to idle when it's ready.
+macOS and Windows have dictation built in. **Desktop Linux has essentially nothing.** yap fills that hole — and because it's built keystroke-first rather than app-integration-first, it works in the places other dictation tools give up: terminals, Electron apps, remote sessions, anything with a text cursor.
 
-Prefer to read before piping to bash? `bootstrap.sh` is ~100 commented lines at the repo root. Manual install is just its steps by hand: `git clone`, `./install.sh`, `systemctl --user enable --now yap yap-tray`.
+And it's genuinely fast. The model stays loaded and warmed in a daemon, so there's no spin-up: release the key and a 3-second utterance is text in ~200 ms on an ordinary desktop CPU. No GPU required. The whole install is ~200 MB of Python and a ~630 MB model.
+
+## What you get
+
+🎤 **Push-to-talk dictation** — hold Right Ctrl (configurable, per-action hotkeys), speak, release. Soft chirps confirm the mic opened and closed. Smart touches you'll stop noticing because they just work: back-to-back dictations get joined with a space, filler artifacts like a hallucinated trailing "Thank you." are scrubbed, and silence is detected *before* the model can invent words for it.
+
+📼 **A meeting recorder** — `yap meeting` (or a hotkey, or the tray) records long-form audio to a WAV while a timestamped transcript grows in real time, 30 seconds at a time. Stop, and the transcript opens — ready to paste into an LLM for a summary. Crash-safe by construction: pull the plug mid-meeting and you still have a playable WAV and every chunk transcribed so far. Point the mic at a PipeWire monitor source and it captures the *other side* of your calls too.
+
+🖱️ **A tray icon** that tells the truth — idle mic, red while recording, a dot during meetings, slashed if the daemon's down. Mic picker, hotkey pickers, updates, all in the menu.
+
+🚀 **Real releases** — installs pin to the stable channel (**bark** 🐶); the adventurous ride the beta channel (**growl** 🐾). `yap update` moves you forward — or deliberately *backward*, so a bad beta is never a trap. Unattended updates exist but are **off** until you opt in.
+
+## Can I trust this?
+
+Fair question for a tool that listens to your mic and synthesizes keystrokes. The answers, verifiable in the source:
+
+- **Audio never leaves your machine.** Transcription is local ONNX inference. The only network calls are the model download from Hugging Face (once) and `git fetch` when *you* check for updates.
+- **The mic is only open while you hold the key** (or during a meeting you explicitly started, with a visible tray indicator). No wake words, no always-on listening.
+- **The installer is ~100 commented lines** you can read before piping to bash, and it pins you to a tagged, immutable release — not whatever the main branch woke up as.
+- **Nothing updates itself behind your back.** `yap update` runs when you run it; the daily timer ships disabled.
+- **It's ~1,700 lines of readable Python** (one daemon file, one tray file), MIT-licensed. The keystroke path is `xdotool type` — the same tool sysadmins have trusted for decades.
 
 ## Using it
 
-**Dictate:** hold **Right Ctrl**, speak, release. A soft chirp marks record start/stop. The transcript is typed at your cursor — works in Electron apps (Signal, Slack, VS Code), terminals, browsers, anything that takes keystrokes. Back-to-back dictations get a joining space automatically; filler like a trailing "Thank you." (a model artifact) is scrubbed.
-
-**Record a meeting:** `yap meeting` (or the tray menu, or bind a hotkey). Audio streams to a WAV while a timestamped transcript grows line-by-line every 30 s; `yap meeting` again stops it and opens the transcript. Files land in `~/Documents/yap-meetings/`. Crash-safe: even a hard kill leaves a playable WAV and the partial transcript. To capture *remote* participants of a call, point `yap mic` at a PipeWire monitor source; your mic captures the room side.
-
-**Tray icon:** idle mic / red while dictating / record dot during meetings / slashed when the daemon's down. The menu covers the common knobs: meeting toggle, mic picker, hotkey pickers, updates, channel.
-
-**CLI cheat sheet** (all fast — no model load):
-
-| command | does |
+| | |
 |---|---|
 | `yap status` | daemon, mic, hotkeys, meeting, pending update — one screen |
-| `yap mic [NAME]` | show or set the microphone (substring match) |
-| `yap hotkey [ACTION] [KEY\|none]` | per-action hotkeys: `dictate` (hold), `meeting` (tap) |
-| `yap meeting` / `yap meeting status` | toggle / inspect the meeting recorder |
-| `yap devices` | list input devices |
-| `yap logs` | follow the daemon journal |
-| `yap version` / `yap update` / `yap channel` | see below |
+| `yap mic [NAME]` | pick a microphone (substring match) |
+| `yap hotkey [ACTION] [KEY\|none]` | bind `dictate` (hold) and `meeting` (tap) keys |
+| `yap meeting` | start/stop a recording; `yap meeting status` for elapsed time |
+| `yap update` / `yap channel` | ride the release train; hop between bark and growl |
+| `yap logs` | watch the daemon think |
 
-Config lives at `~/.config/yap/config.json`; most keys apply live via `systemctl --user reload yap`. Notable ones: `microphone`, `hotkeys`, `silence_rms` (VAD threshold), `sound_start/stop/volume` (cues), `device` (`"cpu"` default; `"cuda"` needs `"engine": "nemo"` + the heavy NeMo stack installed — the default `"onnx"` engine is CPU-only and plenty fast).
+Config lives at `~/.config/yap/config.json` — mic, hotkeys, VAD sensitivity (`silence_rms`), sound cues, engine — and most of it applies live via `systemctl --user reload yap`.
 
-## Updates & channels
+## Requirements & honest scope
 
-Releases are immutable `vX.Y.Z` git tags with [GitHub Releases notes](https://github.com/sometimescreekventures/yap/releases). Two floating channel tags say what to run:
+- **Daily-driven on Ubuntu GNOME under X11** — that's the well-worn path. Wayland works via `ydotool` but has seen far fewer miles. Other distros: the installer only assumes `apt` for system packages; everything else is standard systemd-user + Python.
+- English-only for now (that's the Parakeet model's scope, not a design choice).
+- `/usr/bin/python3` ≥ 3.10, ~1 GB disk, any microphone. No GPU needed — CPU inference is 17× realtime.
+- First run: one logout/login if the installer had to add you to the `input` group (kernel-level requirement for reading keyboards), and a one-time ~630 MB model download.
 
-- 🐶 **bark** — stable. The default; fresh installs start here.
-- 🐾 **growl** — beta. Releases soak here first.
+## If something's off
 
-`yap update --check` tells you what your channel offers; `yap update` takes it (few seconds of downtime, refuses mid-meeting). `yap channel growl` hops on the beta train — switching back to bark deliberately *downgrades* you to stable, so a bad beta is never a trap. Unattended daily updates are **off by default** (it's a keystroke-injecting daemon; that's your call): `systemctl --user enable --now yap-update.timer`.
-
-Maintainer side: `./release.sh` cuts a beta, `./release.sh promote` graduates it to stable — promotion re-points bark at the exact commit growl soaked on, never a rebuild.
-
-## Requirements
-
-- Linux, X11 or Wayland (X11 is the well-worn path; Wayland needs `ydotool` + its uinput daemon)
-- `/usr/bin/python3` ≥ 3.10 (a dedicated venv is built at `~/.local/share/yap/`)
-- ~1 GB disk: Python deps + model weights
-- Any mic. GPU optional — CPU transcribes a 3 s clip in ~130 ms on a modern desktop
-- GNOME tray needs the AppIndicator extension (default-enabled on Ubuntu)
-
-## Troubleshooting
-
-- **Dictation types nothing, `yap logs` says no keyboards** → you're not (effectively) in the `input` group yet. Log out and back in.
-- **Your hotkey fights an app** → avoid Alt-family keys (a lone Alt tap opens Electron menu bars). `KEY_F13`–`KEY_F24` are ideal if your keyboard has them; Right Ctrl is the safe default.
-- **Quiet speech gets dropped / silence gets hallucinated** → tune `silence_rms` in config (lower = more sensitive), then reload.
-- **No tray icon** → `sudo apt install gir1.2-ayatanaappindicator3-0.1`, then `systemctl --user restart yap-tray`; on non-Ubuntu GNOME also enable the AppIndicator shell extension.
-- **anaconda on PATH** → doesn't matter; everything runs from the dedicated venv built off `/usr/bin/python3`.
+- **Nothing types + logs say "no keyboards"** → the `input` group hasn't taken effect; log out and back in.
+- **Hotkey misbehaves in some app** → avoid Alt-family keys (a lone Alt tap opens Electron menu bars); `F13`–`F24` are gold if your keyboard has them.
+- **Quiet speech dropped / silence hallucinating** → nudge `silence_rms` down / up, reload.
+- **No tray icon** → `sudo apt install gir1.2-ayatanaappindicator3-0.1`, restart `yap-tray`; non-Ubuntu GNOME also needs the AppIndicator extension enabled.
 
 ## Uninstall
 
@@ -77,4 +74,10 @@ rm -rf ~/.local/share/yap ~/.local/bin/yap ~/.config/yap \
 systemctl --user daemon-reload
 ```
 
-Your recordings in `~/Documents/yap-meetings/` and the clone in `~/tools/yap` are yours to keep or delete.
+Your recordings (`~/Documents/yap-meetings/`) and the clone stay — they're yours.
+
+## Credits & license
+
+Built on NVIDIA's [Parakeet-TDT-0.6B-v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) via [onnx-asr](https://github.com/istupakov/onnx-asr). Sibling of [blurt](https://github.com/sometimescreekventures/blurt), the macOS original — the two share design DNA and trade bug fixes.
+
+MIT — see [LICENSE](LICENSE). Use it, fork it, put it on every Linux box you own.
