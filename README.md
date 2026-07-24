@@ -10,12 +10,12 @@ Also on board: a meeting recorder that live-transcribes long-form audio, a tray 
 curl -fsSL https://raw.githubusercontent.com/sometimescreekventures/yap/main/bootstrap.sh | bash
 ```
 
-That's the whole thing. The script is idempotent (safe to re-run) and does, in order: installs the few system packages that are missing (`git`, `xdotool`/`ydotool`, the tray's AppIndicator typelib — the only `sudo` steps, and it tells you before each), adds you to the `input` group if needed, clones this repo to `~/tools/yap`, pins a fresh install to the latest **stable release**, builds a dedicated venv (first run pulls several GB of Python deps — this is the slow part), and enables the daemon + tray under systemd.
+That's the whole thing. The script is idempotent (safe to re-run) and does, in order: installs the few system packages that are missing (`git`, `xdotool`/`ydotool`, the tray's AppIndicator typelib — the only `sudo` steps, and it tells you before each), adds you to the `input` group if needed, clones this repo to `~/tools/yap`, pins a fresh install to the latest **stable release**, builds a dedicated venv (~200 MB of Python deps), and enables the daemon + tray under systemd.
 
 Two first-run facts worth knowing:
 
 - **If it added you to the `input` group, you must log out and back in once.** It says so loudly and arranges for yap to auto-start on that next login. (This is a hard requirement of reading keyboards via evdev — `newgrp` is not enough for systemd services.)
-- The first daemon start downloads the Parakeet model (~1.2 GB) from Hugging Face. `yap logs` shows progress; the tray icon flips from "down" to idle when it's ready.
+- The first daemon start downloads the Parakeet model (~630 MB, int8 ONNX) from Hugging Face. `yap logs` shows progress; the tray icon flips from "down" to idle when it's ready.
 
 Prefer to read before piping to bash? `bootstrap.sh` is ~100 commented lines at the repo root. Manual install is just its steps by hand: `git clone`, `./install.sh`, `systemctl --user enable --now yap yap-tray`.
 
@@ -39,7 +39,7 @@ Prefer to read before piping to bash? `bootstrap.sh` is ~100 commented lines at 
 | `yap logs` | follow the daemon journal |
 | `yap version` / `yap update` / `yap channel` | see below |
 
-Config lives at `~/.config/yap/config.json`; most keys apply live via `systemctl --user reload yap`. Notable ones: `microphone`, `hotkeys`, `silence_rms` (VAD threshold), `sound_start/stop/volume` (cues), `device` (`"cpu"` default; `"cuda"` is faster but takes ~5 GB VRAM).
+Config lives at `~/.config/yap/config.json`; most keys apply live via `systemctl --user reload yap`. Notable ones: `microphone`, `hotkeys`, `silence_rms` (VAD threshold), `sound_start/stop/volume` (cues), `device` (`"cpu"` default; `"cuda"` needs `"engine": "nemo"` + the heavy NeMo stack installed — the default `"onnx"` engine is CPU-only and plenty fast).
 
 ## Updates & channels
 
@@ -56,7 +56,7 @@ Maintainer side: `./release.sh` cuts a beta, `./release.sh promote` graduates it
 
 - Linux, X11 or Wayland (X11 is the well-worn path; Wayland needs `ydotool` + its uinput daemon)
 - `/usr/bin/python3` ≥ 3.10 (a dedicated venv is built at `~/.local/share/yap/`)
-- ~6 GB disk: Python deps + model weights
+- ~1 GB disk: Python deps + model weights
 - Any mic. GPU optional — CPU transcribes a 3 s clip in ~130 ms on a modern desktop
 - GNOME tray needs the AppIndicator extension (default-enabled on Ubuntu)
 

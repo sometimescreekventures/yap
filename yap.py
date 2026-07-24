@@ -61,6 +61,7 @@ UPDATE_CHANNELS = ("bark", "growl")      # bark = stable (default), growl = beta
 
 DEFAULTS: dict = {
     "microphone": None,                 # substring match against sd.query_devices; null = default.
+    "engine": "onnx",                   # "onnx" (onnx-asr int8, light) or "nemo" (full stack, cuda-capable).
     "hotkeys": {                        # evdev KEY_* name per action; null = unbound.
         "dictate": "KEY_RIGHTCTRL",     #   hold to talk (the classic yap behavior).
         "meeting": None,                #   tap to start/stop a meeting recording.
@@ -124,6 +125,9 @@ def load_config() -> dict:
         print(f"yap: unknown update_channel {cfg['update_channel']!r}; "
               f"using {DEFAULTS['update_channel']!r}", file=sys.stderr)
         cfg["update_channel"] = DEFAULTS["update_channel"]
+    if cfg["engine"] not in ("onnx", "nemo"):
+        print(f"yap: unknown engine {cfg['engine']!r}; using 'onnx'", file=sys.stderr)
+        cfg["engine"] = "onnx"
     return cfg
 
 
@@ -568,6 +572,55 @@ class ParakeetASR:
         if hasattr(first, "text"):
             return (first.text or "").strip()
         return str(first).strip()
+
+
+# NeMo-era HF ids -> onnx-asr registry names, so a config that predates the
+# engine switch keeps working untouched.
+_ONNX_MODEL_ALIASES = {
+    "nvidia/parakeet-tdt-0.6b-v2": "nemo-parakeet-tdt-0.6b-v2",
+    "nvidia/parakeet-tdt-0.6b-v3": "nemo-parakeet-tdt-0.6b-v3",
+}
+
+
+def onnx_model_name(model: str) -> str:
+    return _ONNX_MODEL_ALIASES.get(model, model)
+
+
+class OnnxParakeetASR:
+    """Parakeet via onnx-asr + onnxruntime (int8). Same seam as ParakeetASR:
+    16 kHz float32 ndarray in, text out, all inference behind _asr_lock.
+
+    Chosen over the NeMo stack after measuring both on this machine
+    (2026-07-24, same real 14.8 s clip): venv 181 MB vs 6.0 GB, model 631 MB
+    vs ~2.4 GB, load 1.4 s vs 6.8 s, peak RSS 1.5 GB vs 5.8 GB, inference
+    871 ms vs 401 ms (both ≫ realtime; imperceptible for dictation), transcripts
+    near-identical. `device` is accepted for signature parity but ignored —
+    this backend is CPU (the [cpu] extra); GPU stays a NeMo-engine thing."""
+
+    def __init__(self, model_name: str, device: str = "cpu"):
+        t0 = time.time()
+        name = onnx_model_name(model_name)
+        print(f"yap: loading {name} (onnx int8, cpu)...", flush=True)
+        import onnx_asr  # deferred: keep the CLI fast path clean
+        self.model = onnx_asr.load_model(name, quantization="int8")
+        print(f"yap: loaded in {((time.time() - t0) * 1000):.0f} ms; warming...", flush=True)
+        silence = np.zeros(int(0.5 * TARGET_RATE), dtype=np.float32)
+        w0 = time.time()
+        self.transcribe(silence)
+        print(f"yap: warmup {((time.time() - w0) * 1000):.0f} ms", flush=True)
+
+    def transcribe(self, audio_16k_f32: np.ndarray) -> str:
+        with _asr_lock:
+            text = self.model.recognize(audio_16k_f32, sample_rate=TARGET_RATE)
+            return (text or "").strip()
+
+
+def make_asr(cfg: dict):
+    """Engine factory. "onnx" is the default; "nemo" remains for A/B and for
+    the cuda device path (requires nemo_toolkit[asr] in the venv)."""
+    if cfg["engine"] == "nemo":
+        return ParakeetASR(cfg["model"], device=cfg["device"])
+    return OnnxParakeetASR(cfg["model"], device=cfg["device"])
 
 
 # --- Transcript post-processing --------------------------------------------
@@ -1275,12 +1328,15 @@ def run_daemon(_args: list[str]) -> int:
     print(f"yap: session={session} config={CONFIG_PATH}", flush=True)
 
     # Model is loaded exactly once; SIGHUP reload re-reads mic + hotkey only.
-    # Changing `model` or `device` in the config requires a full restart.
+    # Changing `engine`, `model`, or `device` in the config requires a full restart.
     cfg = load_config()
     if cfg["device"] not in ("cpu", "cuda"):
         print(f"yap: invalid device {cfg['device']!r}; use 'cpu' or 'cuda'", file=sys.stderr)
         return 2
-    asr = ParakeetASR(cfg["model"], device=cfg["device"])
+    if cfg["engine"] == "onnx" and cfg["device"] == "cuda":
+        print("yap: engine 'onnx' is cpu-only; set \"engine\": \"nemo\" for cuda",
+              file=sys.stderr)
+    asr = make_asr(cfg)
 
     stop_event = threading.Event()
     reload_event = threading.Event()
