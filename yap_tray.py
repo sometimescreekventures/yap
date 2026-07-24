@@ -114,22 +114,31 @@ def update_label(status: dict | None) -> str:
     return "Check for Updates"
 
 
-def parse_devices(output: str) -> list[str]:
-    """Names out of `yap devices` output (idx rate [*] name)."""
-    names = []
-    for line in output.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) == 3 and parts[0].isdigit():
-            name = parts[2]
-            if name.startswith("*"):
-                name = name[1:].strip()
-            names.append(name)
-    return names
+def menu_fingerprint(status: dict | None, devices: list[str]) -> tuple:
+    """Everything the menu *structure* depends on. The menu is rebuilt only
+    when this changes — never during interaction (rebuilding an open menu's
+    children makes it collapse under the pointer)."""
+    st = status or {}
+    hotkeys = st.get("hotkeys") or {}
+    return (
+        status is not None,
+        st.get("mic"),
+        tuple(sorted((k, v) for k, v in hotkeys.items())),
+        st.get("channel"),
+        tuple(devices),
+    )
 
 
 # --- GTK surface -------------------------------------------------------------
 
 class Tray:
+    """Menu lifecycle rule: the menu is a pure function of (status file,
+    device list), rebuilt ONLY when menu_fingerprint() changes — never on
+    open/hover/click. Rebuilding an open menu's children collapses it under
+    the pointer, and running subprocesses in the GTK thread stalls the UI
+    (both shipped in v1 and made the menu flash-and-close). The device list
+    is fetched on a background thread and marshalled in via GLib.idle_add."""
+
     def __init__(self):
         self.indicator = AppIndicator.Indicator.new(
             "yap", "yap-idle", AppIndicator.IndicatorCategory.APPLICATION_STATUS)
@@ -138,31 +147,43 @@ class Tray:
         self.current_icon = "yap-idle"
         self.busy_label: str | None = None  # overrides the update item while working
         self.status: dict | None = None
-        self.menu = Gtk.Menu()
-        self.item_meeting = Gtk.MenuItem(label="Meeting: Start Recording")
-        self.item_meeting.connect("activate", self.on_meeting)
-        self.item_version = Gtk.MenuItem(label="Version: ?")
-        self.item_version.set_sensitive(False)
-        self.item_update = Gtk.MenuItem(label="Check for Updates")
-        self.item_update.connect("activate", self.on_update)
-        self._build_menu()
-        self.indicator.set_menu(self.menu)
+        self.devices: list[str] = []
+        self.fingerprint: tuple | None = None
+        self.item_meeting: Gtk.MenuItem | None = None
+        self.item_version: Gtk.MenuItem | None = None
+        self.item_update: Gtk.MenuItem | None = None
+        self.status = read_status()
+        self.devices = (self.status or {}).get("devices") or []
+        self._rebuild_menu()
         GLib.timeout_add(POLL_MS, self.poll)
-        self.poll()
 
     # -- menu construction
 
-    def _build_menu(self):
-        m = self.menu
+    def _maybe_rebuild(self):
+        fp = menu_fingerprint(self.status, self.devices)
+        if fp != self.fingerprint:
+            self.fingerprint = fp
+            self._rebuild_menu()
+
+    def _rebuild_menu(self):
+        m = Gtk.Menu()
+        self.item_meeting = Gtk.MenuItem(label=meeting_label(self.status))
+        self.item_meeting.connect("activate", self.on_meeting)
+        self.item_meeting.set_sensitive(self.status is not None)
         m.append(self.item_meeting)
         m.append(Gtk.SeparatorMenuItem())
-        m.append(self._submenu("Microphone", self._mic_items))
-        m.append(self._submenu("Dictate Hotkey", lambda: self._hotkey_items("dictate")))
-        m.append(self._submenu("Meeting Hotkey", lambda: self._hotkey_items("meeting")))
+        m.append(self._submenu("Microphone", self._mic_items()))
+        m.append(self._submenu("Dictate Hotkey", self._hotkey_items("dictate")))
+        m.append(self._submenu("Meeting Hotkey", self._hotkey_items("meeting")))
         m.append(Gtk.SeparatorMenuItem())
+        self.item_version = Gtk.MenuItem(label=version_label(self.status))
+        self.item_version.set_sensitive(False)
         m.append(self.item_version)
+        self.item_update = Gtk.MenuItem(
+            label=self.busy_label or update_label(self.status))
+        self.item_update.connect("activate", self.on_update)
         m.append(self.item_update)
-        m.append(self._submenu("Channel", self._channel_items))
+        m.append(self._submenu("Channel", self._channel_items()))
         m.append(Gtk.SeparatorMenuItem())
         restart = Gtk.MenuItem(label="Restart daemon")
         restart.connect("activate", lambda *_: self._run_bg(
@@ -172,22 +193,14 @@ class Tray:
         quit_item.connect("activate", lambda *_: Gtk.main_quit())
         m.append(quit_item)
         m.show_all()
+        self.indicator.set_menu(m)
 
-    def _submenu(self, label: str, build) -> Gtk.MenuItem:
-        """Submenu rebuilt each time it opens, so pickers reflect live state."""
+    def _submenu(self, label: str, entries) -> Gtk.MenuItem:
         item = Gtk.MenuItem(label=label)
         sub = Gtk.Menu()
+        for entry in entries:
+            sub.append(entry)
         item.set_submenu(sub)
-
-        def refresh(*_):
-            for child in sub.get_children():
-                sub.remove(child)
-            for entry in build():
-                sub.append(entry)
-            sub.show_all()
-
-        item.connect("activate", refresh)
-        refresh()
         return item
 
     def _check_item(self, label: str, checked: bool, enabled: bool, cb) -> Gtk.MenuItem:
@@ -200,19 +213,15 @@ class Tray:
 
     def _mic_items(self):
         current = (self.status or {}).get("mic") or ""
-        try:
-            out = subprocess.run([YAP, "devices"], capture_output=True, text=True,
-                                 timeout=10).stdout
-        except (OSError, subprocess.TimeoutExpired):
-            out = ""
         items = []
-        for name in parse_devices(out):
+        for name in self.devices:
             items.append(self._check_item(
                 name, checked=(name == current), enabled=True,
                 cb=lambda _w, n=name: self._run_bg(
                     [YAP, "mic", n], then_reload=True)))
         if not items:
-            dead = Gtk.MenuItem(label="(no devices — is the daemon installed?)")
+            # Daemon down, or predates status-file device publishing.
+            dead = Gtk.MenuItem(label="(no devices — daemon down or too old)")
             dead.set_sensitive(False)
             items = [dead]
         return items
@@ -279,18 +288,26 @@ class Tray:
 
     def poll(self):
         self.status = read_status()
+        self.devices = (self.status or {}).get("devices") or []
         icon = pick_icon(self.status)
         if icon != self.current_icon:
             self.current_icon = icon
             self.indicator.set_icon_full(icon, icon)
+        self._maybe_rebuild()
         self._refresh_labels()
         return True  # keep the GLib timeout alive
 
+    @staticmethod
+    def _set_label(item: Gtk.MenuItem, text: str):
+        # Only touch the widget on real change — a set_label per poll tick
+        # forces a menu relayout 2×/s even while it's open.
+        if item.get_label() != text:
+            item.set_label(text)
+
     def _refresh_labels(self):
-        self.item_meeting.set_label(meeting_label(self.status))
-        self.item_meeting.set_sensitive(self.status is not None)
-        self.item_version.set_label(version_label(self.status))
-        self.item_update.set_label(self.busy_label or update_label(self.status))
+        self._set_label(self.item_meeting, meeting_label(self.status))
+        self._set_label(self.item_version, version_label(self.status))
+        self._set_label(self.item_update, self.busy_label or update_label(self.status))
 
 
 def main() -> int:

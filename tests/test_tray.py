@@ -40,15 +40,32 @@ def test_update_label_state_machine():
         == "Switch to v0.2.0"
 
 
-def test_parse_devices():
-    out = (
-        " idx    rate  name\n"
-        "   0   44100   HDA Intel PCH: ALC897 Analog (hw:0,0)\n"
-        "   2   44100  *Yeti X: USB Audio (hw:1,0)\n"
-        "\n"
-        "* = current system default input.\n"
-    )
-    assert yap_tray.parse_devices(out) == [
-        "HDA Intel PCH: ALC897 Analog (hw:0,0)",
-        "Yeti X: USB Audio (hw:1,0)",
-    ]
+def test_tray_never_shells_out_for_devices():
+    # A `yap devices` subprocess costs ~2.6 s of venv-import CPU; the daemon
+    # publishes the device list in the status file instead. Regression guard
+    # against reintroducing the subprocess (which melted the tray at 23% CPU).
+    import inspect
+    src = inspect.getsource(yap_tray)
+    assert '[YAP, "devices"]' not in src
+    assert '"devices"' in src  # read from status
+
+
+def test_menu_fingerprint_changes_only_on_structural_data():
+    st = {"mic": "Yeti X", "hotkeys": {"dictate": "KEY_RIGHTCTRL", "meeting": None},
+          "channel": "bark", "dictating": False, "meeting_active": False,
+          "meeting_started_at": None, "update": None, "version": "v0.1.0"}
+    devices = ["Yeti X", "Webcam"]
+    base = yap_tray.menu_fingerprint(st, devices)
+    # dynamic state must NOT trigger a rebuild
+    assert yap_tray.menu_fingerprint({**st, "dictating": True}, devices) == base
+    assert yap_tray.menu_fingerprint(
+        {**st, "meeting_active": True, "meeting_started_at": 5.0}, devices) == base
+    assert yap_tray.menu_fingerprint(
+        {**st, "update": {"status": "update_available"}}, devices) == base
+    # structural state must
+    assert yap_tray.menu_fingerprint({**st, "mic": "Webcam"}, devices) != base
+    assert yap_tray.menu_fingerprint(
+        {**st, "hotkeys": {"dictate": "KEY_F13", "meeting": None}}, devices) != base
+    assert yap_tray.menu_fingerprint({**st, "channel": "growl"}, devices) != base
+    assert yap_tray.menu_fingerprint(st, ["Yeti X"]) != base
+    assert yap_tray.menu_fingerprint(None, devices) != base
