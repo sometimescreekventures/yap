@@ -88,7 +88,7 @@ if [ "$FRESH" = 1 ]; then
 fi
 
 # 5. Install (idempotent: venv + multi-GB deps on first run, ~2 s after) ------
-say "running install.sh — first run downloads several GB of Python deps"
+say "running install.sh — first run downloads ~200 MB of Python deps"
 ./install.sh
 
 # 6. Start things -------------------------------------------------------------
@@ -104,7 +104,7 @@ if [ "$NEED_RELOGIN" = 1 ]; then
 else
     say "starting the daemon + tray"
     systemctl --user enable --now yap.service yap-tray.service
-    say "the first daemon start downloads the Parakeet model (~1.2 GB);"
+    say "the first daemon start downloads the Parakeet model (~630 MB);"
     say "watch progress with:  yap logs"
 fi
 

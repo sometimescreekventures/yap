@@ -35,18 +35,20 @@ if ! id -nG "$USER" | tr ' ' '\n' | grep -qx input; then
     warn "    sudo usermod -aG input $USER && newgrp input   (or log out and back in)"
 fi
 
-# 4. Venv + deps. Skip pip install if nemo already imports cleanly.
+# 4. Venv + deps. The default engine is onnx-asr (~180 MB installed) — the
+# NeMo stack (~6 GB) is NOT installed here; only needed for `"engine": "nemo"`
+# (e.g. the cuda path):  ~/.local/share/yap/bin/pip install "nemo_toolkit[asr]"
 if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
     say "creating venv at ${VENV_DIR}"
     /usr/bin/python3 -m venv "${VENV_DIR}"
     "${VENV_DIR}/bin/pip" install --upgrade pip wheel >/dev/null
 fi
-if ! "${VENV_DIR}/bin/python" -c 'import nemo, sounddevice, evdev' 2>/dev/null; then
-    say "installing nemo_toolkit[asr] + audio deps (multi-GB, several minutes)"
+if ! "${VENV_DIR}/bin/python" -c 'import onnx_asr, sounddevice, evdev' 2>/dev/null; then
+    say "installing onnx-asr + audio deps (~200 MB, a minute or two)"
     "${VENV_DIR}/bin/pip" install --prefer-binary \
-        "nemo_toolkit[asr]" sounddevice evdev numpy
+        "onnx-asr[cpu,hub]" sounddevice evdev numpy
 else
-    say "venv already has nemo/sounddevice/evdev — skipping pip install"
+    say "venv already has onnx_asr/sounddevice/evdev — skipping pip install"
 fi
 
 # 5. Default config.
