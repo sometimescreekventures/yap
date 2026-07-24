@@ -11,7 +11,8 @@ Implementation is `yap.py` (daemon + CLI) plus `yap_tray.py` (tray icon — deli
 ## Running
 
 - Dedicated venv lives at `~/.local/share/yap/` — **not** inside the repo. The system `python3` is anaconda3 with a libstdc++ mismatch that breaks `sounddevice` (`libportaudio.so.2` → `GLIBCXX_3.4.32 not found`), so system python is unusable for this tool. Use `/usr/bin/python3` (3.12 on Ubuntu) as the venv's base.
-- Install everything via `./install.sh` from the repo root. Idempotent: re-running it is a no-op when the venv + nemo are already present. Writes the CLI wrapper to `~/.local/bin/yap` and the user unit to `~/.config/systemd/user/yap.service`.
+- New machines: `curl -fsSL https://raw.githubusercontent.com/sometimescreekventures/yap/main/bootstrap.sh | bash` — installs missing apt packages, handles the `input` group (deferring service start to the next login when membership was just added — systemd services don't see `newgrp`), clones to `~/tools/yap`, pins fresh clones to the `bark` tag (staying on the `main` branch — exactly the state `yap update` maintains), runs `install.sh`, enables units. Idempotent; leaves an existing checkout untouched unless it's clean and on `main`.
+- Install/sync via `./install.sh` from the repo root. Idempotent: re-running it is a no-op when the venv + nemo are already present. Writes the CLI wrapper to `~/.local/bin/yap` and the user unit to `~/.config/systemd/user/yap.service`.
 - Requires the user to be in the `input` group (evdev reads `/dev/input/event*`). `install.sh` warns if you're not. Fix: `sudo usermod -aG input $USER && newgrp input` (or log out/in).
 - Under systemd: `systemctl --user enable --now yap`. Logs: `yap logs`. Reload config without reloading the 6-second model: `systemctl --user reload yap` (maps to SIGHUP).
 
